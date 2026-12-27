@@ -279,6 +279,56 @@ static void GlideLink(bool restart) {
   g_glide_x = lroundf(ex), g_glide_y = lroundf(ey);
 }
 
+static uint32 Scramble(uint32 v) {
+  v = (v ^ v >> 15) * 2246822519u, v = (v ^ v >> 13) * 3266489917u;
+  return v ^ v >> 16;
+}
+
+// The game has the rain and the mist of the lost woods on a layer of their own,
+// flat over the screen. Here they are part of the place.
+static void UpdateWeather(bool restart) {
+  int area = overworld_screen_index;
+  bool rain = area == 0x70 ? !(save_ow_event_info[0x70] & 0x20) : sram_progress_indicator < 2;
+  bool fog = (savegame_is_darkworld & 0x40) || !(save_ow_event_info[0x80] & 0x40);
+  g_rain += fmaxf(fminf(rain - g_rain, 0.02f), -0.02f);
+  g_fog += fmaxf(fminf(fog - g_fog, 0.01f), -0.01f);
+  if (restart) g_rain = rain, g_fog = fog;
+  bool strikes = rain && CGADSUB_copy == 0x32 && main_module_index == 9;  // lightning
+  if (strikes && g_flash == 0) {
+    uint32 v = Scramble(g_ticks);  // from another side each time
+    float a = 0.15f + (v >> 8 & 0xff) / 255.0f * 0.5f;
+    g_bolt[0] = (v & 1 ? 0.85f : -0.85f) * cosf(a), g_bolt[1] = -0.53f, g_bolt[2] = -0.85f * sinf(a);
+  }
+  g_flash = strikes ? fminf(g_flash + 0.4f, 1) : g_flash * 0.92f;
+  if (restart || g_flash < 0.02f) g_flash = 0;
+  g_sun_back = g_flash > 0 ? 0 : restart ? 1 : fminf(g_sun_back + 0.025f, 1);
+}
+
+static void BuildRain(void) {
+  enum { kDrops = 950, kFall = 25, kLife = 34 };  // frames in the air, and until the next one
+  static const float kTop = 230, kWind = 0.16f;
+  int drops = kDrops * g_rain;
+  for (int i = 0; i < drops; i++) {
+    uint32 t = g_ticks + Scramble(i) % kLife, r = Scramble(t / kLife * 7919 + i * 104729 + 17);
+    float age = t % kLife;
+    // a spot on the ground somewhere in sight
+    float x = g_cam_x + ((r & 0xfff) / 4095.0f - 0.5f) * 620, z = g_cam_z - 330 + (r >> 12 & 0xfff) / 4095.0f * 520;
+    float y = z / kDepthScale;
+    for (int k = 0; k < 2; k++) y = z / kDepthScale - WorldHeight(x, y);
+    float ground = WorldHeight(x, y) * kHeightScale, power = 0.6f + (r >> 24) / 640.0f;
+    if (age < kFall) {
+      float h = kTop * (1 - (age + 1) / kFall), len = fminf(17, kTop - h), top = ground + h + len;
+      float a = x - h * kWind, b = x - (h + len) * kWind;
+      float s = -40 - 0.55f * power;
+      Quad((float[4][3]){ {b - 0.45f, top, z}, {b + 0.45f, top, z}, {a + 0.45f, ground + h, z}, {a - 0.45f, ground + h, z} },
+           (float[4][2]){ {-1, -1}, {1, -1}, {1, 1}, {-1, 1} }, (float[4]){ s, s, s, s });
+    } else {
+      float p = (age - kFall + 1) / (kLife - kFall), w = 1.2f + 4.5f * p;
+      FlatQuad(x - w, x + w, z - w, z + w, ground + 1.5f, -1, 1, -1, 1, -50 - 0.55f * power * (1 - p));
+    }
+  }
+}
+
 static void CaptureWorld(int width, int height, uint32 render_flags, bool was_world) {
   static uint32 last_sum;
   static float ref;
@@ -360,7 +410,11 @@ static void CaptureWorld(int width, int height, uint32 render_flags, bool was_wo
     g_clear[i] = kHaze[night ? 1 : dark ? 2 : 0][i] * g_glow_level;
 
   g_nvtx = g_room_end;
+  UpdateWeather(!was_world);
+  UpdateCharge(!was_world);
   BuildSprites(pal, -1);
+  BuildCharge();
+  BuildRain();
   g_ticks++;
   CaptureOverlay(width, height, render_flags);
   g_active = true;
