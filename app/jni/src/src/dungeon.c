@@ -2541,6 +2541,13 @@ void SavePalaceDeaths() {  // 80f9dd
     death_save_counter = 0;
 }
 
+RoomDrawHook *g_room_draw_hook;
+
+static void CallRoomDrawHook(int kind, bool done) {
+  if (g_room_draw_hook)
+    g_room_draw_hook(kind, done);
+}
+
 void Dungeon_LoadRoom() {  // 81873a
   Dungeon_LoadHeader();
   dung_unk6 = 0;
@@ -2632,8 +2639,11 @@ void Dungeon_LoadRoom() {  // 81873a
 
   for (dung_load_ptr_offs = 0; dung_load_ptr_offs != 0x18C; dung_load_ptr_offs += 4) {
     MovableBlockData m = movable_block_datas[dung_load_ptr_offs >> 2];
-    if (m.room == dungeon_room_index)
+    if (m.room == dungeon_room_index) {
+      CallRoomDrawHook(kRoomObjBlock, false);
       DrawObjects_PushableBlock(m.tilemap, dung_load_ptr_offs);
+      CallRoomDrawHook(kRoomObjBlock, true);
+    }
   }
 
   uint16 t;
@@ -2647,7 +2657,9 @@ void Dungeon_LoadRoom() {  // 81873a
       do {
         t = dung_torch_data[i >> 1];
         i += 2;
+        CallRoomDrawHook(kRoomObjTorch, false);
         DrawObjects_LightableTorch(t, i - 2);
+        CallRoomDrawHook(kRoomObjTorch, true);
       } while (dung_torch_data[i >> 1] != 0xffff);
       break;
     }
@@ -2684,12 +2696,14 @@ void RoomData_DrawObject_Door(uint16 a) {  // 818916
   uint8 door_type = a >> 8;
   uint8 position = a >> 4 & 0xf;
 
+  CallRoomDrawHook(kRoomObjDoor | door_type, false);
   switch (a & 3) {
   case 0: RoomDraw_Door_North(door_type, position); break;
   case 1: RoomDraw_Door_South(door_type, position); break;
   case 2: RoomDraw_Door_West(door_type, position); break;
   case 3: RoomDraw_Door_East(door_type, position); break;
   }
+  CallRoomDrawHook(kRoomObjDoor | door_type, true);
 }
 
 void RoomData_DrawObject(uint16 r0, const uint8 *level_data) {  // 81893c
@@ -2704,16 +2718,22 @@ void RoomData_DrawObject(uint16 r0, const uint8 *level_data) {  // 81893c
     uint8 y = (r0 >> 10);
     uint16 dst = y * 64 + x;
     if (idx < 0xf8) {
+      CallRoomDrawHook(kRoomObjList1 | idx, false);
       LoadType1ObjectSubtype1(idx, DstoPtr(dst), dst);
+      CallRoomDrawHook(kRoomObjList1 | idx, true);
     } else {
       idx = (idx & 7) << 4 | ((r0 >> 8) & 3) << 2 | (r0 & 3);
+      CallRoomDrawHook(kRoomObjList3 | idx, false);
       LoadType1ObjectSubtype3(idx, DstoPtr(dst), dst);
+      CallRoomDrawHook(kRoomObjList3 | idx, true);
     }
   } else {
     uint8 x = (r0 & 3) << 4 | (r0 >> 12) & 0xf;
     uint8 y = ((r0 >> 8) & 0xf) << 2 | (idx >> 6);
     uint16 dst = y * 64 + x;
+    CallRoomDrawHook(kRoomObjList2 | (idx & 0x3f), false);
     LoadType1ObjectSubtype2(idx & 0x3f, DstoPtr(dst), dst);
+    CallRoomDrawHook(kRoomObjList2 | (idx & 0x3f), true);
   }
 }
 

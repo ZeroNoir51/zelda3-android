@@ -31,6 +31,11 @@ public class GameState {
     /** Toggle the extended aspect ratio at runtime; applied on the game thread. */
     public static native void setWidescreen(boolean on);
     public static native boolean isWidescreen();
+    /** Show supported rooms in 3d or as the original 2d picture; applied on the game thread. */
+    public static native void setRoom3d(boolean on);
+    public static native boolean isRoom3d();
+    /** False when the renderer can't do it (it needs OutputMethod = OpenGL ES). */
+    public static native boolean hasRoom3d();
     /** Toggle the CRT filter (scanlines + rgb mask) at runtime; applied on the game thread. */
     public static native void setCrtFilter(boolean on);
     public static native boolean isCrtFilter();

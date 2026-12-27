@@ -34,6 +34,11 @@ typedef struct PpuPixelPrioBufs {
   PpuZbufType data[kPpuXPixels];
 } PpuPixelPrioBufs;
 
+// When set, the second layer of the main screen comes from here, with a color
+// of its own for every pixel.
+typedef void PpuWorldLineFunc(struct Ppu *ppu, int y, PpuZbufType *z, uint16 *rgb, PpuZbufType zhi, PpuZbufType zlo);
+extern PpuWorldLineFunc *g_ppu_world_line;
+
 enum {
   kPpuRenderFlags_NewRenderer = 1,
   // Render mode7 upsampled by 4x4

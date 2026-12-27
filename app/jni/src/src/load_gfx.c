@@ -1,3 +1,4 @@
+#include "room3d.h"
 #include "zelda_rtl.h"
 #include "variables.h"
 #include "snes/snes_regs.h"
@@ -1449,9 +1450,9 @@ void SpotlightInternal(uint8 x, uint8 y) {  // 80f29d
     COLDATA_copy1 = 0x40;
     COLDATA_copy2 = 0x80;
   }
+  INIDISP_copy = 0xf;
   IrisSpotlight_ConfigureTable();
   HDMAEN_copy = 0x80;
-  INIDISP_copy = 0xf;
 }
 
 void IrisSpotlight_ConfigureTable() {  // 80f312
@@ -1493,6 +1494,13 @@ void IrisSpotlight_ConfigureTable() {  // 80f312
 
   memcpy(hdma_table_unused, hdma_table_dynamic, 224  * sizeof(uint16));
 
+  if (Room3D_IsOn()) {
+    // a plain fade instead of the circle, over the same frames
+    IrisSpotlight_ResetTable();
+    int level = spotlight_var1 * 15 / 126;
+    INIDISP_copy = level < 15 ? level : 15;
+  }
+
   int delta = kSpotlight_delta_size[spotlight_var2 >> 1];
   int goal = kSpotlight_goal[spotlight_var2 >> 1];
   if (enhanced_features0 & kFeatures0_WidescreenVisualFixes) {
@@ -1514,6 +1522,7 @@ void IrisSpotlight_ConfigureTable() {  // 80f312
     INIDISP_copy = 0x80;
   } else {
     IrisSpotlight_ResetTable();
+    INIDISP_copy = 0xf;
   }
   subsubmodule_index = 0;
   submodule_index = 0;

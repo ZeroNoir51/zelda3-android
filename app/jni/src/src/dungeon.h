@@ -90,6 +90,12 @@ void OrientLampLightCone();
 void PrepareDungeonExitFromBossFight();
 void SavePalaceDeaths();
 void Dungeon_LoadRoom();
+// Told about every room object right before and after it is drawn. Kind is the
+// number of the object within its list | list << 8.
+enum { kRoomObjList1 = 0x000, kRoomObjList2 = 0x100, kRoomObjList3 = 0x200, kRoomObjDoor = 0x300,
+       kRoomObjBlock = 0x400, kRoomObjTorch = 0x401 };
+typedef void RoomDrawHook(int kind, bool done);
+extern RoomDrawHook *g_room_draw_hook;
 void RoomDraw_DrawAllObjects(const uint8 *level_data);
 void RoomData_DrawObject_Door(uint16 a);
 void RoomData_DrawObject(uint16 r0, const uint8 *level_data);

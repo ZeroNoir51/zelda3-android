@@ -397,6 +397,8 @@ static bool HandleIniConfig(int section, const char *key, char *value) {
       return ParseBool(value, &g_config.linear_filtering);
     } else if (StringEqualsNoCase(key, "CrtFilter")) {
       return ParseBool(value, &g_config.crt_filter);
+    } else if (StringEqualsNoCase(key, "Room3D")) {
+      return ParseBool(value, &g_config.room3d);
     } else if (StringEqualsNoCase(key, "NoSpriteLimits")) {
       return ParseBool(value, &g_config.no_sprite_limits);
     } else if (StringEqualsNoCase(key, "LinkGraphics")) {

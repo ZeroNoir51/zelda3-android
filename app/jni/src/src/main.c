@@ -23,6 +23,7 @@
 #include "zelda_cpu_infra.h"
 
 #include "config.h"
+#include "room3d.h"
 #include "assets.h"
 #include "load_gfx.h"
 #include "util.h"
@@ -180,6 +181,8 @@ static void DrawPpuFrameWithPerf() {
   extern void SecondScreen_CaptureFrameHook(const uint8 *px, int pitch, int width, int height);
   SecondScreen_CaptureFrameHook(pixel_buffer, pitch,
                                 g_snes_width * render_scale, g_snes_height * render_scale);
+  Room3D_TitleGlow(pixel_buffer, pitch, g_snes_width, g_snes_height, render_scale);
+  Room3D_Capture(g_snes_width, g_snes_height, g_ppu_render_flags);
   g_renderer_funcs.EndDraw();
 }
 
@@ -605,6 +608,10 @@ int main(int argc, char** argv) {
 
     SDL_LockMutex(g_audio_mutex);
     bool is_replay = ZeldaRunFrame(inputs);
+    // The game stops to slide the screen to the next area. With the world in one
+    // piece there is nothing to slide, so that wait goes by in a few frames.
+    for (int i = 0; i < 9 && !is_replay && Room3D_IsScrollWait(); i++)
+      ZeldaRunFrame(inputs);
     SDL_UnlockMutex(g_audio_mutex);
 
     frameCtr++;

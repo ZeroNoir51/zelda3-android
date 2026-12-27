@@ -12,6 +12,7 @@
 #include "load_gfx.h"
 #include "messaging.h"
 #include "config.h"
+#include "room3d.h"
 #include "zelda_rtl.h"
 #include "snes/ppu.h"
 #include "second_screen_tables.h"
@@ -426,6 +427,7 @@ static volatile int g_pending_equip_slot;
 static volatile int g_pending_assign_x_slot;
 static volatile int g_pending_widescreen = -1;
 static volatile int g_pending_crt_filter = -1;
+static volatile int g_pending_room3d = -1;
 static volatile int g_pending_hide_hud = -1;
 static volatile int g_pending_controls_set;
 static uint8 g_pending_controls[12];
@@ -460,6 +462,15 @@ bool SS_IsWidescreen(void) {
   if (pending >= 0) return pending != 0;
   return g_zenv.ppu && g_zenv.ppu->extraLeftRight != 0;
 }
+
+void SS_SetRoom3D(bool on) { g_pending_room3d = on ? 1 : 0; }
+
+bool SS_IsRoom3D(void) {
+  int pending = g_pending_room3d;
+  return pending >= 0 ? pending != 0 : g_config.room3d;
+}
+
+bool SS_HasRoom3D(void) { return Room3D_IsAvailable(); }
 
 void SS_SetCrtFilter(bool on) { g_pending_crt_filter = on ? 1 : 0; }
 
@@ -590,6 +601,11 @@ void SecondScreen_RunFrameHook(void) {
     g_pending_widescreen = -1;
     extern void ZeldaSetWidescreen(bool enable);
     ZeldaSetWidescreen(ws != 0);
+  }
+  int r3d = g_pending_room3d;
+  if (r3d >= 0) {
+    g_pending_room3d = -1;
+    g_config.room3d = r3d != 0;
   }
   int crt = g_pending_crt_filter;
   if (crt >= 0) {

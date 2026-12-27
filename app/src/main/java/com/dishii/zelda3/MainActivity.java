@@ -50,7 +50,7 @@ public class MainActivity extends SDLActivity {
         public void onDisplayChanged(int displayId) {}
     };
 
-    // Debug: `adb shell am broadcast -a com.dishii.zelda3.DUMP` writes the
+    // Debug: `adb shell am broadcast -a com.zeronoir51.zelda3dual.DUMP` writes the
     // second screen's current frame to the app's external files dir.
     private final BroadcastReceiver dumpReceiver = new BroadcastReceiver() {
         @Override
@@ -81,7 +81,7 @@ public class MainActivity extends SDLActivity {
             displayManager.registerDisplayListener(displayListener, null);
             showSecondScreenIfPresent();
 
-            IntentFilter dumpFilter = new IntentFilter("com.dishii.zelda3.DUMP");
+            IntentFilter dumpFilter = new IntentFilter(getPackageName() + ".DUMP");
             if (Build.VERSION.SDK_INT >= 33) {
                 registerReceiver(dumpReceiver, dumpFilter, 2 /* Context.RECEIVER_EXPORTED */);
             } else {

@@ -55,6 +55,7 @@ typedef struct Config {
   bool enable_audio;
   bool linear_filtering;
   bool crt_filter;
+  bool room3d;
   uint8 output_method;
   uint16 audio_freq;
   uint8 audio_channels;

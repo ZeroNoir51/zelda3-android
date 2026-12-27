@@ -24,9 +24,15 @@ The rom is only read to build the assets (zelda3_assets.dat) — it is never cop
 
 The game itself is controller only, but the bottom screen has full touch controls (map, inventory, equipping items).
 
+## Zelda3 Dual+: 3D view (test version)
+
+This fork can show the game as a small 3D scene, in the style of "HD-2D": houses, caves, the castle, its sewers and the whole outdoors, with light, shadows and depth of field. It is all built on the device from your own ROM; the game itself plays as before. The 2D/3D button on the second screen switches between both views, and `Room3D` in zelda3.ini sets the one to start with.
+
+Known gaps: most dungeons are still 2D, rain and fog are missing from the 3D outdoors, and the Skull Woods have broken pieces. Only tested on the AYN Thor.
+
 ## Settings
 
-Common options can be changed from the settings screen on the bottom panel. Everything else is in Android/data/com.dishii.zelda3/files/zelda3.ini — edit it with a text editor.
+Common options can be changed from the settings screen on the bottom panel. Everything else is in Android/data/com.zeronoir51.zelda3dual/files/zelda3.ini — edit it with a text editor.
 
 Default settings:
 - L3 Turbo button
@@ -35,7 +41,7 @@ Default settings:
 
 ## Optional: providing zelda3_assets.dat yourself
 
-If you'd rather extract the assets on a computer, drop your zelda3_assets.dat into Android/data/com.dishii.zelda3/files and the app will use it and skip the ROM prompt. You can create it with the manual instructions on the original repository, or on-device as follows if you don't have access to a computer:
+If you'd rather extract the assets on a computer, drop your zelda3_assets.dat into Android/data/com.zeronoir51.zelda3dual/files and the app will use it and skip the ROM prompt. You can create it with the manual instructions on the original repository, or on-device as follows if you don't have access to a computer:
 
 1. Download PyDroid: https://play.google.com/store/apps/details?id=ru.iiec.pydroid3&hl=en_US. Choose to skip any options that ask for money, you can do all of the following steps without paying.
 2. Open the hamburger menu at the top left of the app and select Pip.
@@ -47,7 +53,7 @@ If you'd rather extract the assets on a computer, drop your zelda3_assets.dat in
 8. Open PyDroid again, open the hamburger menu, and select Terminal.
 9. Navigate to where you placed the rom file. (If you are unfamiliar with terminal commands, "ls" lists the folders and files and "cd Foldername" changes the directory. An example using the 0.3 release of zelda3 above would be "cd Download" "cd zelda3-0.3" "cd zelda3-0.3" or simply "cd Download/zelda3-0.3/zelda3-0.3")
 10. Paste in this command `python3 assets/restool.py --extract-from-rom`
-11. It should pause for a while and when it finishes you should be able to see zelda3_assets.dat in the same folder as your rom. You can go ahead and copy that to the Android/data/com.dishii.zelda3/files location.
+11. It should pause for a while and when it finishes you should be able to see zelda3_assets.dat in the same folder as your rom. You can go ahead and copy that to the Android/data/com.zeronoir51.zelda3dual/files location.
 
 # Building
 
@@ -71,6 +77,6 @@ The generated tables (`src/platform/linux/ss_sheets.h`, `ss_textures.h`) come fr
 
 To use an MSU-1 audio pack instead of the built-in music:
 
-1. Copy the pack files (`alttp_msu-1.pcm`, `alttp_msu-2.pcm`, ...) into `Android/data/com.dishii.zelda3/files/msu/`.
-2. In `Android/data/com.dishii.zelda3/files/zelda3.ini`, set `EnableMSU = true`, `MSUPath = msu/alttp_msu-`, and `AudioFreq = 44100` (use `48000` for OPUZ packs).
+1. Copy the pack files (`alttp_msu-1.pcm`, `alttp_msu-2.pcm`, ...) into `Android/data/com.zeronoir51.zelda3dual/files/msu/`.
+2. In `Android/data/com.zeronoir51.zelda3dual/files/zelda3.ini`, set `EnableMSU = true`, `MSUPath = msu/alttp_msu-`, and `AudioFreq = 44100` (use `48000` for OPUZ packs).
 3. Relaunch the game.

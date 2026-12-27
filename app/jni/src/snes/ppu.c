@@ -808,6 +808,33 @@ static void PpuDrawMode7Upsampled(Ppu *ppu, uint y) {
 #undef DRAW_PIXEL
 }
 
+PpuWorldLineFunc *g_ppu_world_line;
+static uint16 g_world_rgb[kPpuXPixels];
+
+static void PpuDrawWorld(Ppu *ppu, int y, PpuZbufType zhi, PpuZbufType zlo) {
+  static PpuZbufType line[kPpuXPixels];
+  if (!IS_SCREEN_ENABLED(ppu, false, 1))
+    return;
+  bool mosaic = IS_MOSAIC_ENABLED(ppu, 1);
+  g_ppu_world_line(ppu, mosaic ? y - ppu->mosaicModulo[y - 1] : y, line, g_world_rgb, zhi, zlo);
+  if (mosaic) {
+    int left = kPpuExtraLeftRight - ppu->extraLeftRight;
+    for (int i = kPpuExtraLeftRight * 2 + 255 - left; i >= left; i--) {
+      int j = i - ppu->mosaicModulo[i - left];
+      line[i] = line[j], g_world_rgb[i] = g_world_rgb[j];
+    }
+  }
+  PpuWindows win;
+  IS_SCREEN_WINDOWED(ppu, false, 1) ? PpuWindows_Calc(&win, ppu, 1) : PpuWindows_Clear(&win, ppu, 1);
+  PpuZbufType *d = ppu->bgBuffers[0].data;
+  for (int w = 0; w < win.nr; w++) {
+    if (win.bits & (1 << w))
+      continue;
+    for (int i = win.edges[w] + kPpuExtraLeftRight, e = win.edges[w + 1] + kPpuExtraLeftRight; i < e; i++)
+      if (line[i] > d[i]) d[i] = line[i];
+  }
+}
+
 static void PpuDrawBackgrounds(Ppu *ppu, int y, bool sub) {
 // Top 4 bits contain the prio level, and bottom 4 bits the layer type.
 // SPRITE_PRIO_TO_PRIO can be used to convert from obj prio to this prio.
@@ -833,7 +860,9 @@ static void PpuDrawBackgrounds(Ppu *ppu, int y, bool sub) {
     else
       PpuDrawBackground_4bpp(ppu, y, sub, 0, 0xc000, 0x8000);
 
-    if (IS_MOSAIC_ENABLED(ppu, 1))
+    if (g_ppu_world_line && !sub)
+      PpuDrawWorld(ppu, y, 0xb100, 0x7100);
+    else if (IS_MOSAIC_ENABLED(ppu, 1))
       PpuDrawBackground_4bpp_mosaic(ppu, y, sub, 1, 0xb100, 0x7100);
     else
       PpuDrawBackground_4bpp(ppu, y, sub, 1, 0xb100, 0x7100);
@@ -901,6 +930,10 @@ static NOINLINE void PpuDrawWholeLine(Ppu *ppu, uint y) {
   
   dst += (ppu->extraLeftRight - ppu->extraLeftCur);
 
+  bool world = g_ppu_world_line && ppu->mode == 1 && IS_SCREEN_ENABLED(ppu, false, 1);
+#define MAIN_COLOR(i) (world && ((v = ppu->bgBuffers[0].data[i]) == 0x500 || (v & 0xf00) == 0x100) ? \
+    g_world_rgb[i] : ppu->cgram[ppu->bgBuffers[0].data[i] & 0xff])
+  uint32 v;
   uint32 windex = 0;
   do {
     uint32 left = cwin.edges[windex] + kPpuExtraLeftRight, right = cwin.edges[windex + 1] + kPpuExtraLeftRight;
@@ -912,7 +945,7 @@ static NOINLINE void PpuDrawWholeLine(Ppu *ppu, uint y) {
       // Math is disabled (or has no effect), so can avoid the per-pixel maths check
       uint32 i = left;
       do {
-        uint32 color = ppu->cgram[ppu->bgBuffers[0].data[i] & 0xff];
+        uint32 color = MAIN_COLOR(i);
         dst[0] = ppu->brightnessMult[color & clip_color_mask] << 16 |
                  ppu->brightnessMult[(color >> 5) & clip_color_mask] << 8 |
                  ppu->brightnessMult[(color >> 10) & clip_color_mask];
@@ -924,7 +957,7 @@ static NOINLINE void PpuDrawWholeLine(Ppu *ppu, uint y) {
       // Need to check for each pixel whether to use math or not based on the main screen layer.
       uint32 i = left;
       do {
-        uint32 color = ppu->cgram[ppu->bgBuffers[0].data[i] & 0xff], color2;
+        uint32 color = MAIN_COLOR(i), color2;
         uint8 main_layer = (ppu->bgBuffers[0].data[i] >> 8) & 0xf;
         uint32 r = color & clip_color_mask;
         uint32 g = (color >> 5) & clip_color_mask;
@@ -955,6 +988,7 @@ static NOINLINE void PpuDrawWholeLine(Ppu *ppu, uint y) {
     }
   } while (cw_clip_math >>= 1, ++windex < cwin.nr);
 
+  #undef MAIN_COLOR
   // Clear out stuff on the sides.
   if (ppu->extraLeftRight - ppu->extraLeftCur != 0)
     memset(dst_org, 0, sizeof(uint32) * (ppu->extraLeftRight - ppu->extraLeftCur));

@@ -247,6 +247,10 @@ const uint8 *GetMap8toTileAttr() {
   return kMap8DataToTileAttr;
 }
 
+uint8 GetOverworldAreaHead(int screen) {
+  return kOverworldAreaHeads[screen];
+}
+
 const uint16 *GetMap16toMap8Table() {
   return kMap16ToMap8;
 }

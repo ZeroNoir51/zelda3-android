@@ -11,7 +11,7 @@ import java.util.Date;
 
 /**
  * Last-resort crash reporter. Any uncaught exception gets written to crash.txt
- * in the app's external files dir (Android/data/com.dishii.zelda3/files) so a
+ * in the app's external files dir (Android/data/com.zeronoir51.zelda3dual/files) so a
  * user hitting an instant close at launch has something to attach to a bug
  * report even without adb (issue #19), then control passes to the system
  * handler so the process still dies normally.

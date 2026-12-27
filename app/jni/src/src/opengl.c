@@ -6,6 +6,7 @@
 #include "util.h"
 #include "glsl_shader.h"
 #include "config.h"
+#include "room3d.h"
 
 #define CODE(...) #__VA_ARGS__
 
@@ -211,6 +212,8 @@ static bool OpenGLRenderer_Init(SDL_Window *window) {
 
   if (g_config.shader)
     g_glsl_shader = GlslShader_CreateFromFile(g_config.shader, g_opengl_es);
+
+  Room3D_InitGL(g_opengl_es);  // even if off: it can be switched on while playing
   
   return true;
 }
@@ -252,6 +255,13 @@ static void OpenGLRenderer_EndDraw() {
 
   int viewport_x = (drawable_width - viewport_width) >> 1;
   int viewport_y = (drawable_height - viewport_height) >> 1;
+
+  if (Room3D_IsActive()) {
+    Room3D_Render(drawable_width, drawable_height,
+                  viewport_x, viewport_y, viewport_width, viewport_height);
+    SDL_GL_SwapWindow(g_window);
+    return;
+  }
 
   glBindTexture(GL_TEXTURE_2D, g_texture.gl_texture);
   if (g_draw_width == g_texture.width && g_draw_height == g_texture.height) {
@@ -303,6 +313,7 @@ static const struct RendererFuncs kOpenGLRendererFuncs = {
 
 void OpenGLRenderer_Create(struct RendererFuncs *funcs, bool use_opengl_es) {
   g_opengl_es = use_opengl_es;
+  SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
   if (!g_opengl_es) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);

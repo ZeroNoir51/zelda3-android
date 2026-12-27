@@ -143,6 +143,7 @@ public class MinimapView extends View {
 
     // touch regions (recomputed during draw)
     private final RectF tabItemsR = new RectF(), tabGearR = new RectF(), tabMapR = new RectF();
+    private final RectF view3dR = new RectF();   // 2D/3D switch, empty when unavailable
     private final RectF tabSettingsR = new RectF(), remapBackR = new RectF();
     private final RectF[] settingsRowR = new RectF[12 + FEAT_MASKS.length];
     private final RectF[] remapRowR = new RectF[12];
@@ -1642,7 +1643,18 @@ public class MinimapView extends View {
         float bh = tabH - 34 * u;   // keep clear of the bottom gesture inset
         float sq = bh;              // square settings button on the right
         tabSettingsR.set(w - 8 * u - sq, y, w - 8 * u, y + bh);
-        float x0 = 8 * u, xr = tabSettingsR.left - 8 * u, tgap = 8 * u;
+        boolean has3d = false, on3d = false;
+        if (!nativeBroken) {
+            try {
+                has3d = GameState.hasRoom3d();
+                on3d = GameState.isRoom3d();
+            } catch (UnsatisfiedLinkError e) {
+                nativeBroken = true;
+            }
+        }
+        if (has3d) view3dR.set(tabSettingsR.left - 8 * u - sq, y, tabSettingsR.left - 8 * u, y + bh);
+        else view3dR.setEmpty();
+        float x0 = 8 * u, xr = (has3d ? view3dR.left : tabSettingsR.left) - 8 * u, tgap = 8 * u;
         float bw = (xr - x0 - 2 * tgap) / 3f;
         tabGearR.set(x0, y, x0 + bw, y + bh);
         tabMapR.set(x0 + bw + tgap, y, x0 + 2 * bw + tgap, y + bh);
@@ -1650,6 +1662,7 @@ public class MinimapView extends View {
         drawTabButton(c, tabGearR, "GEAR", tab == TAB_GEAR);
         drawTabButton(c, tabMapR, "MAP", tab == TAB_MAP);
         drawTabButton(c, tabItemsR, "ITEMS", tab == TAB_ITEMS);
+        if (has3d) drawTabButton(c, view3dR, on3d ? "3D" : "2D", on3d);
         drawTabButton(c, tabSettingsR, null, tab == TAB_SETTINGS);
         drawCog(c, tabSettingsR.centerX(), tabSettingsR.centerY(), bh * 0.28f);
     }
@@ -2006,6 +2019,13 @@ public class MinimapView extends View {
         if (tabItemsR.contains(x, y)) { tab = (tab == TAB_ITEMS) ? TAB_MAP : TAB_ITEMS; leaveSubPanel(); return true; }
         if (tabMapR.contains(x, y)) { tab = TAB_MAP; leaveSubPanel(); return true; }
         if (tabGearR.contains(x, y)) { tab = (tab == TAB_GEAR) ? TAB_MAP : TAB_GEAR; leaveSubPanel(); return true; }
+        if (view3dR.contains(x, y)) {
+            boolean on = !GameState.isRoom3d();
+            GameState.setRoom3d(on);
+            updateIni("[Graphics]", "Room3D", on ? "1" : "0");
+            invalidate();
+            return true;
+        }
         if (tabSettingsR.contains(x, y)) {
             tab = (tab == TAB_SETTINGS) ? TAB_MAP : TAB_SETTINGS;
             // re-scan here rather than per frame in case a pack was just copied over
