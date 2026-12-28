@@ -13,6 +13,7 @@
 #include "dungeon.h"
 #include "snes/ppu.h"
 #include "player.h"
+#include "oam_owner.h"
 
 // World space: x and z are room pixels inside the part of the room that can be
 // walked without a transition: one quadrant of 256x256, or two or four of them
@@ -27,6 +28,7 @@ enum {
   kMaxVerts = 144 * 1024,
   kMaxSpots = 16,  // as in the shader
   kBarRows = 4,         // tile rows below the room in its texture, for things in front of it
+  kPotRows = 2,         // and more below those, for the drawing of a pot
   kOverlayMaxW = 256 + kPpuExtraLeftRight * 2, kOverlayMaxH = 240,
 };
 
@@ -56,7 +58,7 @@ typedef struct Vtx { float x, y, z, u, v, shade; } Vtx;
 
 static bool g_active, g_gl_ready;
 static bool g_world;                           // what is shown is the overworld, see room3d_world.inc
-static uint8 g_room_px[kTiles * (kTiles + kBarRows) * 64 * 4];
+static uint8 g_room_px[kTiles * (kTiles + kBarRows + kPotRows) * 64 * 4];
 static uint8 g_atlas_px[kAtlasW * kAtlasH * 4];
 static uint32 g_ppu_px[kOverlayMaxW * kOverlayMaxH];
 static uint8 g_overlay_px[kOverlayMaxW * kOverlayMaxH * 4];
@@ -74,6 +76,11 @@ static float g_window[4], g_window_x, g_sun_power;  // y0, y1, z0, z1 on the wes
 static float g_lamp_pos[3], g_lamp_power;       // dies away after the flame is gone
 static float g_spot[kMaxSpots][4], g_spot_color[kMaxSpots][3];  // torches: position and power
 static int g_num_spots;
+// Those that Link lights: which spot each is, and its tile in the room. How much
+// it burns is kept by its number in the game.
+static struct { int spot; uint8 x, z; } g_torch[kMaxSpots];
+static int g_num_torches;
+static float g_torch_level[16];
 static int g_tw = 32, g_th = 32;                // size of the walkable part, in tiles
 static int g_org_x, g_org_z;                    // where it starts in the room, in tiles
 static float g_dark;                            // 1: nothing to see without the lamp
@@ -179,23 +186,25 @@ static void TraceRoom(int room) {
 // ---------------------------------------------------------------- textures
 
 // Final color of every palette entry, with color math and brightness applied.
-static void BuildPalette(uint8 out[256][3]) {
+static void BuildColor(int i, uint16 color, uint8 out[3]) {
   Ppu *ppu = g_zenv.ppu;
   int fixed[3] = { ppu->fixedColorR, ppu->fixedColorG, ppu->fixedColorB };
-  for (int i = 0; i < 256; i++) {
-    // sprites only take part in color math with their upper four palettes
-    // the darkness of a cave is left to the lights
-    bool math = dung_want_lights_out ? false : i < 128 ? (ppu->mathEnabled & 2) : ((ppu->mathEnabled & 0x10) && i >= 192);
-    for (int j = 0; j < 3; j++) {
-      int c = ppu->cgram[i] >> (j * 5) & 0x1f;
-      if (math && !(ppu->addSubscreen && ppu->screenEnabled[1])) {
-        c = ppu->subtractColor ? c - fixed[j] : c + fixed[j];
-        if (ppu->halfColor) c >>= 1;
-        c = c < 0 ? 0 : c > 31 ? 31 : c;
-      }
-      out[i][j] = c * 255 * ppu->brightness / (31 * 15);
+  // sprites only take part in color math with their upper four palettes
+  // the darkness of a cave is left to the lights
+  bool math = dung_want_lights_out ? false : i < 128 ? (ppu->mathEnabled & 2) : ((ppu->mathEnabled & 0x10) && i >= 192);
+  for (int j = 0; j < 3; j++) {
+    int c = color >> (j * 5) & 0x1f;
+    if (math && !(ppu->addSubscreen && ppu->screenEnabled[1])) {
+      c = ppu->subtractColor ? c - fixed[j] : c + fixed[j];
+      if (ppu->halfColor) c >>= 1;
+      c = c < 0 ? 0 : c > 31 ? 31 : c;
     }
+    out[j] = c * 255 * ppu->brightness / (31 * 15);
   }
+}
+
+static void BuildPalette(uint8 out[256][3]) {
+  for (int i = 0; i < 256; i++) BuildColor(i, g_zenv.ppu->cgram[i], out[i]);
 }
 
 static bool IsBlankTile(uint16 e) {
@@ -267,6 +276,26 @@ static void BuildBarTexture(const uint8 (*pal)[3]) {
     DrawTile4bpp(g_room_px + (g_th + i / g_tw) * 8 * stride + i % g_tw * 8 * 4, stride,
                  &ppu->vram[(ppu->bgLayer[1].tileAdr + (e & 0x3ff) * 16) & 0x7fff], e & 0x4000, e & 0x8000,
                  pal + (e >> 10 & 7) * 16);
+  }
+}
+
+// A pot is drawn standing on a slab. Apart: the pot, its edge drawn on all
+// around, and the slab with nothing on it.
+static int g_pot_x, g_pot_z;  // one of them, in tiles; x < 0: none
+static const uint8 kPotEdge[16] = { 8, 5, 4, 3, 2, 2, 2, 2, 2, 2, 3, 4, 5, 8, 8, 8 };  // first pixel of each row
+
+static void BuildPotTexture(void) {
+  if (g_pot_x < 0) return;
+  int stride = g_tw * 8 * 4;
+  const uint8 *from = g_room_px + g_pot_z * 8 * stride + g_pot_x * 8 * 4;
+  uint8 *to = g_room_px + (g_th + kBarRows) * 8 * stride;
+  for (int y = 0; y < 16; y++) {
+    int row = IntMin(IntMax(y, 1), 12), e = kPotEdge[row];
+    for (int x = 0; x < 16; x++) {
+      bool pot = x >= kPotEdge[y] && x < 16 - kPotEdge[y];
+      memcpy(to + y * stride + x * 4, from + row * stride + IntMin(IntMax(x, e), 15 - e) * 4, 4);
+      memcpy(to + y * stride + (16 + x) * 4, pot ? from + 13 * stride + 8 * 4 : from + y * stride + x * 4, 4);
+    }
   }
 }
 
@@ -792,7 +821,7 @@ struct ObjShape {
   uint8 depth;     // for upright things, how deep they are; 0: all of the drawing
   uint8 flags;
 };
-enum { kObjLight = 1, kObjWall = 2, kObjFire = 4, kObjOnTop = 8 };
+enum { kObjLight = 1, kObjWall = 2, kObjFire = 4, kObjOnTop = 8, kObjPot = 16 };
 
 static const ObjShape kShapes[] = {
   { 0x022, 0, 0,  6,  9 },               // fence
@@ -819,7 +848,7 @@ static const ObjShape kShapes[] = {
   { 0x216, 2, 2,  8, 12 },
   { 0x219, 2, 2,  8, 12 },               // chest
   { 0x22c, 4, 4,  8, 14 },               // heavy block
-  { 0x22f, 2, 2,  8, 12 },               // pot
+  { 0x22f, 2, 2,  8, 12, 0, kObjPot },   // pot
   { 0x24b, 0, 0,  0, 46, 0, kObjWall },  // weapons
   { 0x24c, 0, 0, 12, 20, 0, kObjLight }, // forge
   { 0x24d, 0, 0,  6, 10 },               // water trough
@@ -889,6 +918,83 @@ static void EmitBox(int tx, int tz, int tw, int th, const ObjShape *s) {
   }
   if (s->flags & kObjLight)
     AddSpot((x0 + x1) / 2, h + 7, (zb + z1) / 2, 1, 1.0f, 0.62f, 0.28f);
+  if (s->kind == 0x401 && g_num_spots < kMaxSpots) {
+    g_torch[g_num_torches].spot = g_num_spots;
+    g_torch[g_num_torches].x = g_org_x + tx, g_torch[g_num_torches++].z = g_org_z + tz;
+    AddSpot((x0 + x1) / 2, h + 7, (zb + z1) / 2, 0, 1.0f, 0.62f, 0.28f);
+  }
+}
+
+// Round, with the drawing laid over it from where the camera looks.
+static void EmitPot(int tx, int tz) {
+  enum { kSides = 12, kRings = 9 };
+  static const float kPot[kRings][2] = {  // radius, height
+    {3.6f, 0}, {5.1f, 1.8f}, {6, 4.2f}, {6, 6.4f}, {5, 8.6f}, {3.5f, 9.8f}, {3.5f, 11.2f}, {2.4f, 11.2f}, {0, 9.6f},
+  };
+  float x = tx * 8 + 8, z = tz * 8 + 8, base = GroundAt(x, z + 4), v0 = (g_th + kBarRows) * 8;
+  float up = cosf(kPitch), away = sinf(kPitch);
+  FlatQuad(x - 8, x + 8, z - 8, z + 8, base, 16, 32, v0, v0 + 16, 0.95f);
+  for (int i = 0; i + 1 < kRings; i++) {
+    for (int k = 0; k < kSides; k++) {
+      float p[4][3], uv[4][2], shade[4];
+      for (int n = 0; n < 4; n++) {
+        const float *ring = kPot[i + (n < 2)];
+        float a = (k + (n == 1 || n == 2)) * 6.2831853f / kSides, dx = cosf(a) * ring[0], dz = sinf(a) * ring[0];
+        p[n][0] = x + dx, p[n][1] = base + ring[1], p[n][2] = z + dz;
+        uv[n][0] = 8 + dx, uv[n][1] = v0 + fmaxf(7 - (ring[1] - 5.6f) * up + dz * away, 0.5f);
+        shade[n] = 0.84f + 0.02f * ring[1];
+      }
+      Quad(p, uv, shade);
+    }
+  }
+  for (int j = tz; j < tz + 2; j++)
+    for (int i = tx; i < tx + 2; i++)
+      g_used[j][i] |= 1, g_surface[j][i] = base + 11;
+  g_pot_x = tx, g_pot_z = tz;
+}
+
+// An open chest: the drawing shows the rim, the back of the inside, its bottom
+// and, in the last five rows, the front.
+static void EmitOpenChest(int tx, int tz) {
+  float x0 = tx * 8, x1 = x0 + 16, z0 = tz * 8, z1 = z0 + 16, base = GroundAt(x0 + 8, z1 - 4), h = base + 8, low = base + 1.5f;
+  FlatQuad(x0, x1, z0, z0 + 2, h, x0, x1, z0, z0 + 2, 1.06f);
+  FlatQuad(x0, x1, z1 - 2, z1, h, x0, x1, z0 + 10, z0 + 11, 1.06f);
+  FlatQuad(x0, x0 + 2, z0 + 2, z1 - 2, h, x0, x0 + 2, z0 + 2, z0 + 10, 1.06f);
+  FlatQuad(x1 - 2, x1, z0 + 2, z1 - 2, h, x1 - 2, x1, z0 + 2, z0 + 10, 1.06f);
+  FrontQuad(x0 + 2, x1 - 2, z0 + 2, low, h, x0 + 2, x1 - 2, z0 + 2, z0 + 6, 0.90f, 0.72f);
+  SideQuad(x0 + 2, z0 + 2, z1 - 2, low, h, x0 + 3.5f, z0 + 3, z0 + 5, 0.80f);
+  SideQuad(x1 - 2, z0 + 2, z1 - 2, low, h, x1 - 3.5f, z0 + 3, z0 + 5, 0.80f);
+  FlatQuad(x0 + 2, x1 - 2, z0 + 2, z1 - 2, low, x0 + 2, x1 - 2, z0 + 6, z0 + 10, 0.90f);
+  FrontQuad(x0, x1, z1, base, h, x0, x1, z0 + 11, z1, 0.90f, 0.72f);
+  SideQuad(x0, z0, z1, base, h, x0 + 0.5f, z0 + 3, z0 + 5, 0.62f);
+  SideQuad(x1, z0, z1, base, h, x1 - 0.5f, z0 + 3, z0 + 5, 0.62f);
+  for (int j = tz; j < tz + 2; j++)
+    for (int i = tx; i < tx + 2; i++)
+      g_used[j][i] |= 1, g_surface[j][i] = h;
+}
+
+// The game marks the ones that burn in its list of things in the room, and takes
+// the mark away when they go out.
+static void FollowTorches(bool at_once) {
+  for (int n = 0; n < g_num_torches; n++) {
+    float *power = &g_spot[g_torch[n].spot][3];
+    *power = 0;
+    for (int i = dung_index_of_torches_start >> 1; i < 16; i++) {
+      int pos = (dung_object_tilemap_pos[i] & 0x1fff) >> 1;
+      if ((pos & 63) != g_torch[n].x || pos >> 6 != g_torch[n].z) continue;
+      float to = dung_object_tilemap_pos[i] & 0x8000 ? 1 : 0, *level = &g_torch_level[i];
+      *level = at_once ? to : *level < to ? fminf(*level + 0.07f, to) : fmaxf(*level - 0.035f, to);
+      *power = *level;
+      break;
+    }
+  }
+}
+
+// How many lights burn: with many each one gives less.
+static float SpotsLit(void) {
+  float n = 0;
+  for (int i = 0; i < g_num_spots; i++) n += fminf(g_spot[i][3], 1);
+  return n;
 }
 
 // Dishes and the like belong to the table they were drawn on.
@@ -926,6 +1032,15 @@ static void EmitFurniture(int tx, int tz) {
     if (!full) break;
   }
 #undef FREE
+  if ((s->flags & kObjPot) && w == 2 && h == 2) {
+    EmitPot(tx, tz);
+    return;
+  }
+  // open, its drawing is dark below the rim
+  if (s->kind == 0x219 && w == 2 && h == 2 && RoomPixel(tx * 8 + 8, tz * 8 + 3) == RoomPixel(tx * 8 + 8, tz * 8)) {
+    EmitOpenChest(tx, tz);
+    return;
+  }
   EmitBox(tx, tz, w, h, s);
   if (s->depth)
     for (int z = tz; z < tz + h; z++)
@@ -1034,7 +1149,8 @@ static void BuildRoom(void) {
   memset(g_surface, 0, sizeof(g_surface));
   memset(g_box_len, 0, sizeof(g_box_len));
   g_fire_power = 0;
-  g_num_spots = 0;
+  g_num_spots = g_num_torches = 0;
+  g_pot_x = -1;
   FindLevels();
   FindGround();
   FoldWalls();
@@ -1134,6 +1250,7 @@ typedef struct Piece {
   int x, y, size, group;  // in world pixels
   bool shadow, flame;
   int ground;             // for a shadow, the line it is centered on
+  int who;                // who drew it, see oam_owner.h
 } Piece;
 
 static int FindGroup(int *parent, int i) {
@@ -1145,6 +1262,7 @@ static int FindGroup(int *parent, int i) {
 static float WorldHeight(float x, float y);
 static float WorldFootZ(float x, float foot, float air);
 static int LinkAir(void);
+static void CameraEye(float eye[3]);
 static int LinkX(void) { return g_world ? link_x_coord : (link_x_coord & 0x1ff) - g_org_x * 8; }
 static int LinkZ(void) { return g_world ? link_y_coord : (link_y_coord & 0x1ff) - g_org_z * 8; }
 static int AncX(int k) { return ((ancilla_x_lo[k] | ancilla_x_hi[k] << 8) & 0x1ff) - g_org_x * 8; }
@@ -1239,21 +1357,25 @@ static int g_num_still;
 
 static void PlaceStill(void) {
   int cells = 0;
-  float light = g_zenv.ppu->brightness * 255 / (31 * 15.0f);
   const WorldArea *a;
   g_num_still = 0;
   for (int n = 0; (a = World_FiguresAt(n)) != NULL; n++) {
     if (a->org_x > g_cam_x + 340 || a->org_x + a->tiles * 8 < g_cam_x - 340) continue;
+    const uint16 *raw = World_SpriteColors(a);
+    uint8 colors[128][3];
+    for (int i = 0; i < 128; i++) BuildColor(128 + i, raw[i], colors[i]);
     for (int k = 0, i = 0; k < a->num_figures; k++) {
       const WorldFigure *f = &a->figures[k];
       int i0 = i;
       while (i < a->num_pieces && a->pieces[i].who == k) i++;
       float x = f->x, y = f->y, z = (y + WorldHeight(x + 8, y + 8)) * kDepthScale;
-      if (f->active || f->gone || fabsf(x - g_cam_x) > 340 || z < g_cam_z - 460 || z > g_cam_z + 330) continue;
+      if ((f->active && !f->apart) || f->gone || fabsf(x - g_cam_x) > 340 || z < g_cam_z - 460 || z > g_cam_z + 330) continue;
       if (cells + i - i0 > kStillCells || g_num_still == countof(g_still)) return;
       Still *s = &g_still[g_num_still++];
       float left = 10000, right = 0;
       int ground = -1;
+      bool usual = false;  // see BuildSprites
+      for (int j = i0; j < i; j++) usual |= a->pieces[j].shadow;
       s->first = cells, s->foot = 0;
       for (int j = i0; j < i; j++) {
         const WorldPiece *q = &a->pieces[j];
@@ -1261,10 +1383,11 @@ static void PlaceStill(void) {
         uint8 *cell = g_atlas_px + ((at >> 4) * 16 * kAtlasW + (at & 15) * 16) * 4;
         for (int t = 0; t < 256; t++) {
           uint8 *d = cell + ((t >> 4) * kAtlasW + (t & 15)) * 4;
-          int c = q->px[t] ? a->sprite_pal[q->px[t]] : 0;
-          d[0] = (c & 31) * light, d[1] = (c >> 5 & 31) * light, d[2] = (c >> 10 & 31) * light, d[3] = q->px[t] ? 255 : 0;
+          const uint8 *c = colors[q->px[t]];
+          bool any = q->px[t] != 0;
+          d[0] = any ? c[0] : 0, d[1] = any ? c[1] : 0, d[2] = any ? c[2] : 0, d[3] = any ? 255 : 0;
         }
-        if (IsShadowPiece(cell, q->size, &center)) {
+        if ((q->shadow || !usual) && IsShadowPiece(cell, q->size, &center)) {
           ground = q->y + center + 3;
           memset(cell, 0, 16 * 4);
           for (int t = 1; t < 16; t++) memset(cell + t * kAtlasW * 4, 0, 16 * 4);
@@ -1310,6 +1433,71 @@ static void DrawStill(bool across) {
 // character, and stood up on the line where the lowest of them ends.
 static int g_glide_x, g_glide_y;  // from where Link is to where he is shown
 
+// What Link's own sword and moves leave around him: it goes where he goes.
+static bool IsLinksEffect(int who) {
+  static const uint8 kTypes[] = { 0x0d, 0x22, 0x26, 0x2a, 0x2b, 0x30, 0x31, 0x35, 0x3b, 0x3c };
+  if (who < kOwner_Ancilla) return false;
+  for (int i = 0; i < countof(kTypes); i++)
+    if (g_oam_owners.at[who].type == kTypes[i]) return true;
+  return false;
+}
+
+// The line a figure stands on. Its outline changes with every pose and its
+// shadow with the height, so the distance from its position is kept until it is
+// clearly another.
+static int SteadyFoot(int who, int bottom) {
+  static struct { uint8 type, state, wait; int off, seen; bool used; } mem[kOwner_Count];
+  int z = g_oam_owners.at[who].z, y = (uint16)(g_oam_owners.at[who].y - link_y_coord), off;
+  if (z >= 0xf0) z -= 256;
+  y = (int16)y + LinkZ();
+  off = bottom + z - y;
+  if (!mem[who].used || mem[who].type != g_oam_owners.at[who].type || mem[who].state < 9) {
+    mem[who].used = true, mem[who].wait = 0, mem[who].off = off;
+    mem[who].type = g_oam_owners.at[who].type;
+  } else if (abs(off - mem[who].off) <= 3) {
+    mem[who].wait = 0;
+  } else if (abs(off - mem[who].seen) > 3) {
+    mem[who].wait = 0;
+  } else if (++mem[who].wait > 20) {
+    mem[who].off += off > mem[who].off ? 1 : -1;
+  }
+  mem[who].seen = off, mem[who].state = g_oam_owners.at[who].state;
+  return y + mem[who].off;
+}
+
+// Where a spot of the drawing of a wall or ledge north of the floor ended up.
+static void OnWall(float x, float y, float *h, float *z) {
+  int tx = IntMax(IntMin((int)x >> 3, g_tw - 1), 0), tz = IntMax(IntMin((int)y >> 3, g_th - 1), 0);
+  const Fold *a = &g_fold[tz][tx], *b = &g_fold[tz + 1][tx];
+  *h = GroundAt(x, y), *z = y;
+  if (CellAt(tx, tz) == kCellWall && a->ok && b->ok) {
+    float t = y / 8 - tz;
+    *h = a->p[1] + (b->p[1] - a->p[1]) * t, *z = a->p[2] + (b->p[2] - a->p[2]) * t;
+  }
+}
+
+// A way through a wall in the north is only painted on it. In the flat game
+// whoever goes in disappears below its upper edge, whose tiles are drawn over
+// the figures. Finds that edge for someone within; also the line of the floor.
+static bool FindDoorway(int x, int y, float *edge, float *floor) {
+  int tx = x >> 3, tz = y >> 3, row = tz;
+  if (tx < 0 || tx >= g_tw || tz < 1 || tz >= g_th || g_cell[tz][tx] == kCellFloor) return false;
+  while (row < g_th && row < tz + 7 && g_cell[row][tx] != kCellFloor) row++;
+  if (CellAt(tx, row) != kCellFloor) return false;
+  int top = row - 1;
+  for (; top >= 0 && top > row - 7; top--) {
+    int m = (top + g_org_z) * kTiles + tx + g_org_x, a = g_attr[top][tx];
+    if (g_cell[top][tx] == kCellFloor) return false;  // stairs from one floor to another
+    if (g_cell[top][tx] == kCellVoid || a == 1 || a == 2 || a == 4 || ((dung_bg1[m] | dung_bg2[m]) & 0x2000)) break;
+  }
+  if (row - 1 - top < 2 || top < 0) return false;
+  // the dark of the opening goes on into the tile with the edge
+  int v = top * 8 + 8, dark = RoomPixel(tx * 8 + 4, v);
+  while (v > top * 8 && g_cell[top][tx] != kCellVoid && RoomPixel(tx * 8 + 4, v - 1) == dark) v--;
+  *edge = v, *floor = row * 8;
+  return true;
+}
+
 static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
   static const uint8 kSizes[8][2] = { {8,16},{8,32},{8,64},{16,32},{16,64},{32,64},{16,32},{16,32} };
   Ppu *ppu = g_zenv.ppu;
@@ -1321,6 +1509,9 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
   int link_group = -1, flame_group = -1;
   bool links[128] = { false }, sword[128] = { false }, got[128] = { false };
   int link_bottom = -1000;
+  const OamOwners *own = &g_oam_owners;
+  bool known = false;  // not right after loading a game
+  for (int i = 0; i < 128; i++) known |= own->who[i] == kOwner_Link;
 
   memset(g_atlas_px, 0, sizeof(g_atlas_px));
   for (int i = 0; i < 128; i++) {
@@ -1330,6 +1521,8 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     int size = kSizes[ppu->objSize][high >> 1 & 1];
     parent[i] = i;
     pc[i].size = 0;
+    int slot = own->who[i] - kOwner_Sprite;
+    if (g_world && slot >= 0 && slot < 16 && World_IsApart(slot)) continue;  // see PlaceStill
     // Unused ones are put on line 0xf0, but Link also passes it when he leaves an area.
     // His are told by the other half of him, right above or below.
     bool his = g_world && (b & 0x1ff) < 0x20 && size == 16, real = sy != 0xf0;
@@ -1367,9 +1560,12 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     // while he looks for a place to land his position is ahead of him
     links[i] = g_world && !(b & 0x100) && (b & 0xff) < 0x20 && abs(pc[i].x + size / 2 - lx - 8) < 20 &&
                pc[i].y > ly - 120 && pc[i].y < ly + 40;
+    int who = pc[i].who = own->who[i];
+    bool other = known && who >= kOwner_Follower && who < kOwner_Ancilla;
+    if (known) links[i] = who == kOwner_Link || (links[i] && !other);
     int tile = b & 0x1ff;
     got[i] = IsReceivedItem(tile, pc[i].x, pc[i].y);
-    if (g_charge > 0.03f && (tile == 5 || tile == 6 || tile == 0x15 || tile == 0x16) &&
+    if (g_charge > 0.03f && !other && (tile == 5 || tile == 6 || tile == 0x15 || tile == 0x16) &&
         abs(pc[i].x + size / 2 - lx - 8) < 34 && abs(pc[i].y + size / 2 - ly - 12) < 40) {
       sword[i] = true;
     }
@@ -1381,12 +1577,26 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
       parent[i] = flame_group;
     }
   }
+  // Who has the usual shadow has no other: a dark bit of a weapon is not one.
+  bool usual[kOwner_Count] = { false };
+  for (int i = 0; i < 128; i++) {
+    int t = ppu->oam[i * 2 + 1] & 0x1ff;
+    if (pc[i].size && pc[i].shadow && (t == 0x6c || t == 0x38)) usual[pc[i].who] = true;
+  }
+  for (int i = 0; i < 128; i++) {
+    int t = ppu->oam[i * 2 + 1] & 0x1ff;
+    if (pc[i].size && pc[i].who >= kOwner_Sprite && pc[i].who < kOwner_Ancilla && usual[pc[i].who] && t != 0x6c && t != 0x38)
+      pc[i].shadow = false;
+  }
 
   for (int i = 0; i < 128; i++) {
     if (!pc[i].size || pc[i].flame) continue;
     int mx = pc[i].x + pc[i].size / 2, my = pc[i].y + pc[i].size / 2;
     if (links[i] && !pc[i].shadow) link_bottom = IntMax(link_bottom, pc[i].y + pc[i].size);
-    if ((mx >= lx - 4 && mx <= lx + 20 && my >= ly - 4 && my <= ly + 34) || links[i] || sword[i] || got[i]) {
+    bool near = mx >= lx - 4 && mx <= lx + 20 && my >= ly - 4 && my <= ly + 34;
+    if (known && pc[i].who >= kOwner_Follower && pc[i].who < kOwner_Ancilla)
+      near = own->at[pc[i].who].state == 10;  // in his hands
+    if (near || links[i] || sword[i] || got[i] || (known && IsLinksEffect(pc[i].who))) {
       if (link_group < 0) link_group = i;
       else parent[FindGroup(parent, i)] = FindGroup(parent, link_group);
     }
@@ -1403,8 +1613,10 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
       // Link never merges with whoever stands next to him
       if (link_group >= 0 && (FindGroup(parent, i) == FindGroup(parent, link_group) ||
                               FindGroup(parent, j) == FindGroup(parent, link_group))) continue;
-      if (pc[i].x < pc[j].x + pc[j].size && pc[j].x < pc[i].x + pc[i].size &&
-          pc[i].y <= pc[j].y + pc[j].size && pc[j].y <= pc[i].y + pc[i].size)
+      if (pc[i].who != pc[j].who) continue;
+      int gap = pc[i].who ? 8 : 0;  // the hand is not always drawn between arm and sword
+      if (pc[i].x < pc[j].x + pc[j].size + gap && pc[j].x < pc[i].x + pc[i].size + gap &&
+          pc[i].y <= pc[j].y + pc[j].size + gap && pc[j].y <= pc[i].y + pc[i].size + gap)
         parent[FindGroup(parent, j)] = FindGroup(parent, i);
     }
   }
@@ -1413,7 +1625,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     int best = -1;
     if (!pc[i].size || !pc[i].shadow) continue;
     for (int j = 0; j < 128; j++) {
-      if (!pc[j].size || pc[j].shadow || pc[j].flame) continue;
+      if (!pc[j].size || pc[j].shadow || pc[j].flame || pc[j].who != pc[i].who) continue;
       int dx = pc[j].x + pc[j].size / 2 - pc[i].x - pc[i].size / 2, dy = pc[i].y - pc[j].y;
       if (FindGroup(parent, j) == FindGroup(parent, i)) { best = -1; break; }
       if (abs(dx) <= 4 && dy >= 0 && dy < 64 && (best < 0 || pc[j].y > pc[best].y) &&
@@ -1436,6 +1648,18 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
   for (int i = 0; i < 128; i++)  // whoever has a shadow stands where that is
     if (pc[i].size && pc[i].shadow)
       foot[pc[i].group] = pc[i].ground + 3;
+  // the piece of a figure that is at his position moves along with that
+  bool placed[kOwner_Count] = { false };
+  for (int n = 0; n < 256; n++) {
+    int i = n & 127, g = pc[i].group, who = pc[i].who;
+    if (!pc[i].size || pc[i].flame || who < kOwner_Sprite || who >= kOwner_Ancilla || placed[who]) continue;
+    if (n < 128 && !pc[i].shadow) continue;
+    int x = (int16)(own->at[who].x - link_x_coord) + LinkX(), y = (int16)(own->at[who].y - link_y_coord) + LinkZ();
+    int z = own->at[who].z >= 0xf0 ? own->at[who].z - 256 : own->at[who].z;
+    if (left[g] > x + 16 || right[g] < x || top[g] > y - z + 24 || (n >= 128 && foot[g] < y - z - 16)) continue;
+    placed[who] = true;
+    foot[g] = SteadyFoot(who, n < 128 ? foot[g] - z : foot[g]);
+  }
   if (flame_group >= 0)
     foot[flame_group] = AncY(flame_slot) + 20;
   if (link_group >= 0) {
@@ -1447,8 +1671,9 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
 
   float base[128], line[128];  // height and depth of the ground they stand on
   int lying[128];  // row of the furniture this one lies on, or -1
+  float limit[128];  // nothing of them is seen above this
   for (int g = 0; g < 128; g++) {
-    base[g] = 0, lying[g] = -1, line[g] = foot[g];
+    base[g] = 0, lying[g] = -1, line[g] = foot[g], limit[g] = 10000;
     if (foot[g] == -1000) continue;
     float w = (right[g] - left[g]) * 0.5f + 1, cx = (left[g] + right[g]) * 0.5f, d = w * 0.55f;
     if (g_world) {
@@ -1467,6 +1692,17 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
       continue;
     }
     if (g == flame_group) continue;
+    float edge, floor;
+    if (FindDoorway((int)cx, foot[g] - 1, &edge, &floor)) {
+      float eye[3], h, z;
+      CameraEye(eye);
+      OnWall(cx, foot[g], &base[g], &line[g]);
+      line[g] += 5;  // the figure is a little behind its line
+      OnWall(cx, edge, &h, &z);
+      limit[g] = eye[1] + (h - eye[1]) * (line[g] - eye[2]) / (z - eye[2]);
+      if (foot[g] - edge < 6) limit[g] = -10000;  // no last bit of the feet stuck to the edge
+      if (foot[g] < floor - 3) continue;
+    }
     // soft round shadow; v beyond the texture tells the shader to draw it
     float cz = foot[g] - 3;
     FlatQuad(cx - w, cx + w, cz - d, cz + d, base[g] + 0.4f, -1, 1, -1, 1, 0.5f);
@@ -1501,22 +1737,35 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     float h1 = base[g] + (foot[g] - pc[i].y) * stretch, h0 = h1 - s * stretch;
     // lower entries are drawn over higher ones
     float z = line[g] - 2 + (128 - i) * 0.02f;
+    float x0 = pc[i].x, k = 1;
+    if (!pc[i].flame && h0 < base[g] - (s > 8 ? 6 : 0.5f)) {  // the big ones often end in empty rows
+      // a blade that points at the viewer would sink into the floor: bring it
+      // towards the eye until it is above, which looks the same from there
+      float eye[3];
+      CameraEye(eye);
+      k = (eye[1] - base[g]) / (eye[1] - h0);
+      x0 = eye[0] + (x0 - eye[0]) * k, z = eye[2] + (z - eye[2]) * k;
+      h0 = base[g], h1 = eye[1] + (h1 - eye[1]) * k;
+    }
+    if (h0 >= limit[g]) continue;
+    float v1 = v + s;
+    if (h1 > limit[g]) v += (h1 - limit[g]) / (h1 - h0) * s, h1 = limit[g];
     float shade = pc[i].flame ? 1.5f : 1.0f;
     if (sword[i] && n < 128) {
       for (int t = 0; t < (int)(s * s); t++) {
         int px = t % (int)s, py = t / (int)s;
         if (!g_atlas_px[(((i >> 4) * 16 + py) * kAtlasW + (i & 15) * 16 + px) * 4 + 3]) continue;
-        float x = pc[i].x + px + 0.5f, h = h1 - (py + 0.5f) * stretch;
+        float x = x0 + (px + 0.5f) * k, h = h1 - (py + 0.5f) * stretch * k;
         blade[0] += 1, blade[1] += x, blade[2] += h, blade[3] += x * x, blade[4] += h * h, blade[5] += x * h;
       }
       sword_z = z;
       if (g_num_blade < countof(g_blade)) {
-        g_blade[g_num_blade].x = pc[i].x, g_blade[g_num_blade].h = h1, g_blade[g_num_blade].z = z;
-        g_blade[g_num_blade].size = s, g_blade[g_num_blade++].cell = i;
+        g_blade[g_num_blade].x = x0, g_blade[g_num_blade].h = h1, g_blade[g_num_blade].z = z;
+        g_blade[g_num_blade].size = s * k, g_blade[g_num_blade++].cell = i;
       }
       shade += 0.8f * g_charge + 0.5f * g_charge_full;
     }
-    FrontQuad(pc[i].x, pc[i].x + s, z, h0, h1, u, u + s, v, v + s, shade, shade);
+    FrontQuad(x0, x0 + s * k, z, h0, h1, u, u + s, v, v1, shade, shade);
   }
   if (blade[0] > 3) {
     // the line through the blade, from Link outwards
@@ -1538,12 +1787,32 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     int g = pc[i].group;
     float u = (i & 15) * 16, v = (i >> 4) * 16, s = pc[i].size;
     float h1 = base[g] + (foot[g] - pc[i].y) * stretch, h0 = h1 - s * stretch;
+    if (h1 > limit[g]) continue;
     float cx = (left[g] + right[g]) * 0.5f, z = line[g] - 2 + (pc[i].x - cx) * 0.7f;
     Quad((float[4][3]){ {cx, h1, z}, {cx, h1, z + s * 0.7f}, {cx, h0, z + s * 0.7f}, {cx, h0, z} },
          (float[4][2]){ {u, v}, {u + s, v}, {u + s, v + s}, {u, v + s} }, (float[4]){ 1, 1, 1, 1 });
   }
   if (g_world) DrawStill(true);
   g_caster_end = g_nvtx;
+}
+
+// Mist lies in every cave, and in the rooms of the dungeons that have no light of
+// their own; it thins out when their torches are lit. None in the houses.
+static float g_mist;
+static bool g_mist_cave;
+
+static bool InCave(void) {
+  return cur_palace_index_x2 == 0xff && (main_tile_theme_index == 6 || main_tile_theme_index == 20);
+}
+
+static void UpdateMist(bool restart) {
+  float want = 0;
+  g_mist_cave = InCave();
+  if (g_mist_cave) want = 0.80f;
+  else if (dung_want_lights_out) want = 1.0f;
+  else if (cur_palace_index_x2 != 0xff && (int8)dung_cur_floor < 0) want = 0.85f * (1 - fminf(SpotsLit(), 1));
+  g_mist += (want - g_mist) * (restart ? 1 : 0.03f);
+  if (g_mist < 0.004f) g_mist = 0;
 }
 
 // The sword gathers light while it is held out, and shines when it is ready. Called before BuildSprites.
@@ -1632,8 +1901,11 @@ static void BuildGlows(void) {
     FrontQuad(x - 46, x + 46, z + 1, -14, 62, -1, 1, -1, 1, -0.16f, -0.16f);
   }
   for (int i = 0; i < g_num_spots; i++)
-    FrontQuad(g_spot[i][0] - 26, g_spot[i][0] + 26, g_spot[i][2] + 8, g_spot[i][1] - 26, g_spot[i][1] + 26,
-              -1, 1, -1, 1, -20.25f, -20.25f);
+    if (g_spot[i][3] > 0) {
+      float glow = -20 - 0.25f * fminf(g_spot[i][3], 1);
+      FrontQuad(g_spot[i][0] - 26, g_spot[i][0] + 26, g_spot[i][2] + 8, g_spot[i][1] - 26, g_spot[i][1] + 26,
+                -1, 1, -1, 1, glow, glow);
+    }
   if (g_lamp_power > 0) {
     // below -10: the same in the color of the lamp
     float x = g_lamp_pos[0], h = g_lamp_pos[1], z = g_lamp_pos[2] + 3;
@@ -1838,6 +2110,7 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
   BuildPalette(pal);
   BuildRoomTexture(pal);
   BuildBarTexture(pal);
+  BuildPotTexture();
   // surroundings: the filler around the room, darkened
   for (int i = 0; i < 3; i++)
     g_clear[i] = g_room_px[i] / 255.0f * (dung_want_lights_out ? 0.04f : 0.35f);
@@ -1848,6 +2121,7 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
     g_room_end = g_nvtx;
   }
   g_nvtx = g_room_end;
+  FollowTorches(moved);
   UpdateCharge(moved);
   BuildSprites(pal, UpdateLamp(moved));
   BuildGlows();
@@ -1858,6 +2132,7 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
   g_dark = dung_want_lights_out ? fixed / 31.0f : 0;
   g_glow_level = ppu->brightness / 15.0f * (dung_want_lights_out ? 1.0f : (ppu->mathEnabled & 2) ? 1.0f - fixed / 31.0f : 1.0f);
   g_ticks++;
+  UpdateMist(moved);
   CaptureOverlay(width, height, render_flags);
 
   float x = LinkX(), z = LinkZ();
@@ -1873,11 +2148,12 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
 
 // ---------------------------------------------------------------- gl
 
-static GLuint g_prog, g_depth_prog, g_blur_prog, g_post_prog;
+static GLuint g_prog, g_depth_prog, g_blur_prog, g_post_prog, g_mist_prog;
 static GLuint g_vao, g_vbo, g_tex[3];
 static GLuint g_shadow_tex[3], g_shadow_fbo[3];      // fire, window, lamp
 static GLuint g_scene_tex, g_scene_depth, g_scene_fbo;
 static GLuint g_blur_tex[4], g_blur_fbo[4];          // half size x2, quarter size x2
+static GLuint g_mist_tex, g_mist_fbo;                // a third of the size
 static int g_target_w, g_target_h;
 static bool g_effects;  // shadow maps and offscreen targets are usable
 
@@ -1961,6 +2237,8 @@ static bool ResizeTargets(int w, int h) {
     MakeTexture(&g_scene_depth, GL_NEAREST);
     glGenFramebuffers(1, &g_scene_fbo);
     glGenFramebuffers(4, g_blur_fbo);
+    glGenFramebuffers(1, &g_mist_fbo);
+    MakeTexture(&g_mist_tex, GL_LINEAR);
     for (int i = 0; i < 4; i++)
       MakeTexture(&g_blur_tex[i], GL_LINEAR);
   }
@@ -1980,6 +2258,11 @@ static bool ResizeTargets(int w, int h) {
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_blur_tex[i], 0);
     ok &= glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
   }
+  glBindTexture(GL_TEXTURE_2D, g_mist_tex);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, IntMax(w / 3, 1), IntMax(h / 3, 1), 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+  glBindFramebuffer(GL_FRAMEBUFFER, g_mist_fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_mist_tex, 0);
+  ok &= glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   g_target_w = w, g_target_h = h;
   return ok;
@@ -2038,6 +2321,8 @@ void Room3D_InitGL(bool opengl_es) {
     uniform float fogClear;  // and this z
     uniform vec3 fogColor;
     uniform vec3 fogEnd;     // where the woods end; amount everywhere, with the rain
+    uniform vec3 skyColor;   // of the clouds themselves
+    uniform vec4 sky;        // how fair it is, strength of the rays, how far the clouds have drifted
     out vec4 color;
 
     float hash(vec2 p) {
@@ -2052,6 +2337,52 @@ void Room3D_InitGL(bool opengl_es) {
       return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
                  mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
     }
+    // Where the light that gets to a point comes through the clouds.
+    vec2 through(vec3 p) {
+      return p.xz - sunDir.xz * (p.y / sunDir.y) - sky.zw;
+    }
+    // How much of a cloud is there, 0 to 1.
+    float cloud(vec2 q) {
+      return smoothstep(0.48, 0.70, noise(q / 250.0) * 0.68 + noise(q / 92.0 + 5.0) * 0.32);
+    }
+    // Light seen in the air on the way to the eye, in shafts that come down steeper
+    // than the shadows tell, to look like it. The gaps they fall through are long the
+    // way the eye crosses them: that is what makes them shafts and not patches.
+    float rays(vec3 p) {
+      vec3 d = eye - p;
+      float top = min((fog.x + 200.0 - p.y) / d.y, 0.8);
+      if (top <= 0.0) return 0.0;
+      float sum = 0.0;
+      for (int k = 0; k < 3; k++) {
+        float t = (float(k) + 0.5) / 3.0;
+        vec3 a = p + d * (t * top);
+        vec2 q = a.xz + vec2(0.625, 0.125) * a.y - sky.zw;
+        vec2 s = vec2(dot(q, vec2(-0.843, 0.538)), dot(q, vec2(0.538, 0.843)));
+        float n = noise(s / vec2(34.0, 230.0) + 31.0) * 0.66 + noise(s / vec2(12.0, 310.0) + 7.0) * 0.34;
+        sum += smoothstep(0.44, 0.74, n) * (1.0 - 0.4 * t);
+      }
+      return sum / 3.0 * (1.0 - 0.8 * cloud(through(p + d * top * 0.5)));
+    }
+    // Wisps of cloud high above the ground, between it and the eye. They keep away
+    // from Link, and those further up pass faster.
+    float wisps(vec3 p) {
+      float near = length((p.xz - vec2(fog.w, fogClear)) * vec2(0.75, 1.0));
+      if (near < 70.0) return 0.0;
+      vec3 d = eye - p;
+      float open = 1.0;
+      for (int k = 0; k < 2; k++) {
+        float at = fog.x + 105.0 + 55.0 * float(k);
+        vec2 q = p.xz + d.xz * max((at - p.y) / d.y, 0.0);
+        vec2 s = (q - sky.zw * (1.6 + 0.7 * float(k))) / vec2(150.0, 105.0) + float(k) * 13.7;
+        float n = noise(s) * 0.56 + noise(s * 2.3 + 3.0) * 0.28 + noise(s * 5.1 + 8.0) * 0.16;
+        open *= 1.0 - 0.42 * smoothstep(0.50, 0.86, n);
+      }
+      return (1.0 - open) * smoothstep(70.0, 230.0, near);
+    }
+    // How much of the mist of the woods lies here.
+    float woods(vec2 q) {
+      return fog.y * smoothstep(fogEnd.x + 20.0, fogEnd.x - 110.0, q.x) * smoothstep(fogEnd.y + 20.0, fogEnd.y - 110.0, q.y);
+    }
     // Sheets of mist one above the other. The way to the eye goes through those
     // that are higher than the point, so they slide over each other.
     float mist(vec3 p) {
@@ -2063,7 +2394,7 @@ void Room3D_InitGL(bool opengl_es) {
         vec2 s = q / 95.0 + vec2(fog.z * (0.9 + 0.35 * float(k)), fog.z * 0.4 - float(k) * 7.3);
         float n = noise(s) * 0.62 + noise(s * 2.7 + 11.0) * 0.38;
         float a = smoothstep(0.22, 0.85, n) * smoothstep(-9.0, 9.0, at - p.y);
-        a *= max(fogEnd.z, fog.y * smoothstep(fogEnd.x + 20.0, fogEnd.x - 110.0, q.x) * smoothstep(fogEnd.y + 20.0, fogEnd.y - 110.0, q.y));
+        a *= max(fogEnd.z, woods(q));
         open *= 1.0 - 0.36 * a;
       }
       float near = length(vec2(p.x - fog.w, p.z - fogClear));
@@ -2131,6 +2462,7 @@ void Room3D_InitGL(bool opengl_es) {
         float f = sprite ? 0.6 : max(dot(n, -sunDir), 0.0);
         if (f > 0.0)
           sum += sunColor * f * visible(sunMap, sunMat, p + (sprite ? -sunDir * 9.0 : n * 1.6), 0.0022);
+        if (sky.x > 0.0) sum *= 1.0 - 0.30 * sky.x * cloud(through(p));
         return sum;
       }
       if (dot(sunColor, vec3(1.0)) > 0.0) {
@@ -2244,15 +2576,27 @@ void Room3D_InitGL(bool opengl_es) {
         return;
       }
       vec3 light = vec3(1.0);
+      // what stands outdoors brings how much it faces up instead of a shade
+      bool stands = mode == 0 && shade > 1.9;
       if (lit) {
         n = normalize(n);
         if (dot(n, eye - pos) < 0.0) n = -n;
+        if (stands) {
+          float up = clamp(shade - 2.0, 0.0, 1.0);
+          n = vec3(0.0, up, sqrt(1.0 - up * up));
+        }
         if (outdoor) n = normalize(mix(n, vec3(0.0, 1.0, 0.0), smoothstep(0.75, 0.92, n.y)));
         light = lighting(pos, n, mode == 1);
       }
-      c.rgb *= shade * light;
+      c.rgb *= (stands ? 1.0 : shade) * light;
       if (outdoor) c.rgb = mix(c.rgb, haze, smoothstep(540.0, 860.0, length(eye - pos)) * 0.8);
       if (outdoor && fog.y + fogEnd.z > 0.0) c.rgb = mix(c.rgb, fogColor, mist(pos));
+      if (outdoor && sky.x > 0.0) {
+        // the woods have enough with their mist
+        float w = woods(pos.xz), near = length(pos.xz - vec2(fog.w, fogClear));
+        c.rgb = mix(c.rgb, skyColor, wisps(pos) * sky.x * (1.0 - 0.85 * w));
+        c.rgb += sunColor * (sky.y * glow * rays(pos) * (1.0 - 0.5 * w) * mix(0.6, 1.0, smoothstep(15.0, 90.0, near))) * (1.0 - 0.75 * min(c.rgb, 1.0));
+      }
       color = vec4(c.rgb, 1.0);
     }
   );
@@ -2287,6 +2631,113 @@ void Room3D_InitGL(bool opengl_es) {
       color = vec4(c, 1.0);
     }
   );
+  // The mist of caves and of dark rooms fills the air: the way from the eye to what
+  // is seen is walked in steps, gathering what floats there and the light on it.
+  static const char kMistFs[] = CODE(
+    in vec2 uv;
+    uniform sampler2D depth;
+    uniform sampler2DShadow lampMap;
+    uniform vec4 lens;    // near, far, half the width and the height seen at depth 1
+    uniform vec3 eye;
+    uniform vec3 view;    // sine and cosine of the angle down; height of the lowest floor
+    uniform vec4 link;    // where he is; how much mist there is
+    uniform vec4 time;    // how far it has drifted, in x and z; how it changes; depth in focus
+    uniform vec2 range;   // as for the blur
+    uniform vec3 tint;
+    uniform vec3 lampPos;
+    uniform vec3 lampColor;
+    uniform vec4 lampView;
+    uniform vec3 firePos;
+    uniform vec3 fireColor;
+    uniform int spots;
+    uniform vec4 spot[16];
+    uniform vec3 spotColor[16];
+    out vec4 color;
+
+    float hash(vec3 p) {
+      p = fract(p * 0.1031);
+      p += dot(p, p.zyx + 31.32);
+      return fract((p.x + p.y) * p.z);
+    }
+    float noise(vec3 p) {
+      vec3 i = floor(p);
+      vec3 f = p - i;
+      f = f * f * (3.0 - 2.0 * f);
+      vec2 e = vec2(0.0, 1.0);
+      return mix(mix(mix(hash(i), hash(i + e.yxx), f.x), mix(hash(i + e.xyx), hash(i + e.yyx), f.x), f.y),
+                 mix(mix(hash(i + e.xxy), hash(i + e.yxy), f.x), mix(hash(i + e.xyy), hash(i + e.yyy), f.x), f.y), f.z);
+    }
+    // the big shapes roll along, the small ones curl around them and rise
+    float big(vec3 p) {
+      return noise(vec3(p.x + time.x, p.y * 1.9 - time.z * 3.0, p.z + time.y) / 46.0);
+    }
+    float amount(vec3 p, float n) {
+      float m = noise(vec3(p.x - time.x * 0.6, p.y * 1.6 - time.z * 9.0, p.z + time.y * 1.7) / 17.0 + n * 2.6);
+      float y = max(p.y - view.z, 0.0);
+      float low = exp(-y / 13.0);
+      // a bed that lies on the floor, and veils that come loose from it
+      return low * (0.20 + 1.15 * smoothstep(0.34, 0.74, n * 0.62 + m * 0.38)) +
+             0.55 * smoothstep(0.52, 0.80, n * 0.55 + m * 0.45) * smoothstep(58.0, 22.0, y);
+    }
+    float lamp(vec3 p) {
+      vec3 d = p - lampPos;
+      vec2 cell;
+      vec3 q;
+      if (abs(d.x) > abs(d.z)) {
+        cell = vec2(d.x > 0.0 ? 0.0 : 1.0, 0.0);
+        q = vec3(d.x > 0.0 ? d.z : -d.z, d.y, abs(d.x));
+      } else {
+        cell = vec2(d.z > 0.0 ? 0.0 : 1.0, 1.0);
+        q = vec3(d.z > 0.0 ? -d.x : d.x, d.y, abs(d.z));
+      }
+      vec2 s = q.xy * lampView.xy / max(q.z, 0.01);
+      if (abs(s.y) > 0.98 || q.z < 2.0) return 1.0;
+      return texture(lampMap, vec3((cell + clamp(s, -0.99, 0.99) * 0.5 + 0.5) * 0.5, (lampView.z - lampView.w / q.z) * 0.5 + 0.5));
+    }
+    void main() {
+      float d = texture(depth, uv).r * 2.0 - 1.0;
+      float z = 2.0 * lens.x * lens.y / (lens.x + lens.y - d * (lens.y - lens.x));
+      vec2 s = (uv * 2.0 - 1.0) * lens.zw;
+      // for each unit of depth
+      vec3 ray = vec3(s.x, -view.x + s.y * view.y, -view.y - s.y * view.x);
+      float first = (view.z + 58.0 - eye.y) / ray.y;
+      float last = min(z, (view.z - 6.0 - eye.y) / ray.y);
+      color = vec4(0.0);
+      if (last <= first) return;
+      const int kSteps = 12;
+      float len = (last - first) / float(kSteps), open = 1.0;
+      float jump = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+      vec3 sum = vec3(0.0);
+      float side = smoothstep(0.24, 0.52, abs(uv.x - 0.5));
+      // little of it outside of the room, and before the edge that it is cut off at
+      float there = mix(0.34, 1.15, smoothstep(-9.0, -0.5, eye.y + ray.y * z - view.z));
+      for (int i = 0; i < kSteps; i++) {
+        float t = first + len * (float(i) + jump);
+        vec3 p = eye + ray * t;
+        float n = big(p), a = amount(p, n);
+        // it parts around Link and gathers where the picture is out of focus
+        float near = length((p - link.xyz) * vec3(1.0, 0.7, 1.0));
+        float far = max(smoothstep(range.x * 0.35, range.y * 0.6, abs(t - time.w)), side);
+        a *= there * link.w * mix(0.25, 1.0, smoothstep(14.0, 85.0, near)) * (0.75 + 0.95 * far);
+        if (a < 0.002) continue;
+        // lit from above: what has more mist over it is darker
+        float relief = clamp(0.85 + 1.9 * (n - big(p + vec3(-5.0, 11.0, -4.0))), 0.35, 1.5);
+        vec3 light = tint * relief;
+        for (int k = 0; k < spots; k++) {
+          vec3 e = spot[k].xyz - p;
+          light += spotColor[k] * (spot[k].w * 0.55 / (1.0 + dot(e, e) / 620.0));
+        }
+        vec3 e = lampPos - p;
+        if (lampColor.r > 0.0) light += lampColor * (0.55 / (1.0 + dot(e, e) / 1100.0) * lamp(p));
+        e = firePos - p;
+        light += fireColor * (0.35 / (1.0 + dot(e, e) / 2600.0));
+        float gone = 1.0 - exp(-a * len * 0.030);
+        sum += light * open * gone;
+        open *= 1.0 - gone;
+      }
+      color = vec4(sum, 1.0 - open);
+    }
+  );
   static const char kPostFs[] = CODE(
     in vec2 uv;
     uniform sampler2D tex;
@@ -2296,6 +2747,8 @@ void Room3D_InitGL(bool opengl_es) {
     uniform vec4 lens;   // near, far, depth in focus, brightness
     uniform vec2 range;  // sharp up to x, fully blurred from y
     uniform float rim;
+    uniform sampler2D mist;
+    uniform float misty;
     uniform vec4 charge;  // Link on the screen, how far the sword is charged, shape of the screen
     out vec4 color;
     void main() {
@@ -2322,6 +2775,10 @@ void Room3D_InitGL(bool opengl_es) {
         }
         c = mix(c, wide / 13.0, smoothstep(0.35, 0.95, away));
       }
+      if (misty > 0.0) {
+        vec4 m = texture(mist, uv);
+        c = c * (1.0 - m.a) + m.rgb;
+      }
       c += max(b2 - 0.52, 0.0) * 0.55;
       c *= 1.0 - dusk;  // and into the dark
       // a little contrast, then darker corners
@@ -2337,6 +2794,7 @@ void Room3D_InitGL(bool opengl_es) {
   g_depth_prog = Link(opengl_es, kVs, kDepthFs);
   g_blur_prog = Link(opengl_es, kScreenVs, kBlurFs);
   g_post_prog = Link(opengl_es, kScreenVs, kPostFs);
+  g_mist_prog = Link(opengl_es, kScreenVs, kMistFs);
 
   glGenVertexArrays(1, &g_vao);
   glGenBuffers(1, &g_vbo);
@@ -2365,6 +2823,11 @@ void Room3D_InitGL(bool opengl_es) {
     glUniform1i(Loc(g_post_prog, "depth"), 1);
     glUniform1i(Loc(g_post_prog, "blur1"), 2);
     glUniform1i(Loc(g_post_prog, "blur2"), 3);
+    glUniform1i(Loc(g_post_prog, "mist"), 5);
+  }
+  if (g_mist_prog) {
+    glUseProgram(g_mist_prog);
+    glUniform1i(Loc(g_mist_prog, "lampMap"), 4);
   }
   glUseProgram(0);
   g_gl_ready = true;
@@ -2488,9 +2951,46 @@ static void SetWeather(void) {
     amb[i] += sun[i] * 0.55f * (1 - back) + 0.10f * f;
     sun[i] = f > 0 ? kBolt[i] * f : sun[i] * back;
   }
+  // clouds pass by when it doesn't rain, and the sun comes down between them
+  float fair = night ? 0 : 1 - g_rain, drift = g_ticks * 0.20f;
+  glUniform4f(Loc(g_prog, "sky"), fair, fair * (dark ? 0.62f : 0.92f), drift, drift * 0.35f);
+  if (dark) glUniform3f(Loc(g_prog, "skyColor"), 0.62f * v, 0.54f * v, 0.64f * v);
+  else glUniform3f(Loc(g_prog, "skyColor"), 0.94f * v, 0.97f * v, 1.0f * v);
   glUniform3fv(Loc(g_prog, "ambient"), 1, amb);
   glUniform3fv(Loc(g_prog, "sunColor"), 1, sun);
   glUniform3fv(Loc(g_prog, "sunDir"), 1, f > 0 ? g_bolt : kWorldSun);
+}
+
+// |half|: half the width and height seen at depth 1. Leaves the mist in g_mist_tex.
+static void DrawMist(int w, int h, const float eye[3], float half_h, float focus, const float range[2]) {
+  GLuint p = g_mist_prog;
+  float v = g_glow_level, dark = dung_want_lights_out ? 0.34f : 1, t = g_ticks;
+  float lamp = 1.9f * g_lamp_power, fire = 1.45f * g_fire_power;
+  glBindFramebuffer(GL_FRAMEBUFFER, g_mist_fbo);
+  glViewport(0, 0, IntMax(w / 3, 1), IntMax(h / 3, 1));
+  glUseProgram(p);
+  BindTexture(4, g_shadow_tex[2]);
+  BindTexture(0, g_scene_depth);
+  glUniform4f(Loc(p, "lens"), kNear, kFar, half_h * w / h, half_h);
+  glUniform3fv(Loc(p, "eye"), 1, eye);
+  glUniform3f(Loc(p, "view"), sinf(kPitch), cosf(kPitch), 0);
+  glUniform4f(Loc(p, "link"), g_link_at[0], g_link_at[1], g_link_at[2], g_mist);
+  glUniform4f(Loc(p, "time"), t * 0.11f, t * 0.035f, t * 0.016f, focus);
+  glUniform2f(Loc(p, "range"), range[0], range[1]);
+  if (g_mist_cave) glUniform3f(Loc(p, "tint"), 0.50f * v * dark, 0.60f * v * dark, 0.64f * v * dark);
+  else glUniform3f(Loc(p, "tint"), 0.42f * v * dark, 0.54f * v * dark, 0.80f * v * dark);
+  glUniform3fv(Loc(p, "lampPos"), 1, g_lamp_pos);
+  glUniform3f(Loc(p, "lampColor"), lamp, lamp * 0.70f, lamp * 0.34f);
+  glUniform4f(Loc(p, "lampView"), kLampFx, kLampFy, (kLampFar + kLampNear) / (kLampFar - kLampNear),
+              2 * kLampFar * kLampNear / (kLampFar - kLampNear));
+  glUniform3fv(Loc(p, "firePos"), 1, g_fire_pos);
+  glUniform3f(Loc(p, "fireColor"), fire, fire * 0.62f, fire * 0.28f);
+  glUniform1i(Loc(p, "spots"), g_num_spots);
+  if (g_num_spots) {
+    glUniform4fv(Loc(p, "spot"), g_num_spots, g_spot[0]);
+    glUniform3fv(Loc(p, "spotColor"), g_num_spots, g_spot_color[0]);
+  }
+  glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
 void Room3D_Render(int drawable_width, int drawable_height,
@@ -2502,7 +3002,7 @@ void Room3D_Render(int drawable_width, int drawable_height,
        (float[4][2]){ {0, 0}, {g_overlay_w, 0}, {g_overlay_w, g_overlay_h}, {0, g_overlay_h} },
        (float[4]){ 1, 1, 1, 1 });
 
-  int room_w = g_world ? kWTexW : g_tw * 8, room_h = g_world ? kWTexH : (g_th + kBarRows) * 8;
+  int room_w = g_world ? kWTexW : g_tw * 8, room_h = g_world ? kWTexH : (g_th + kBarRows + kPotRows) * 8;
   static bool had_world;
   if (!g_world)
     Upload(0, room_w, room_h, g_room_px);
@@ -2586,15 +3086,16 @@ void Room3D_Render(int drawable_width, int drawable_height,
     glUniform4fv(Loc(g_prog, "window"), 1, g_window);
     glUniform1f(Loc(g_prog, "windowX"), g_window_x);
     glUniform1i(Loc(g_prog, "spots"), g_num_spots);
+    float lit = SpotsLit();
     if (g_num_spots) {
       float spot[kMaxSpots][4];
       memcpy(spot, g_spot, sizeof(spot));
       for (int i = 0; i < g_num_spots; i++)
-        spot[i][3] *= 0.85f / (1 + 0.12f * (g_num_spots - 1)) * (1.0f + 0.05f * sinf(g_ticks * 0.21f + i * 1.7f) + 0.03f * sinf(g_ticks * 0.47f + i));
+        spot[i][3] *= 0.85f / (1 + 0.12f * fmaxf(lit - 1, 0)) * (1.0f + 0.05f * sinf(g_ticks * 0.21f + i * 1.7f) + 0.03f * sinf(g_ticks * 0.47f + i));
       glUniform4fv(Loc(g_prog, "spot"), g_num_spots, spot[0]);
       glUniform3fv(Loc(g_prog, "spotColor"), g_num_spots, g_spot_color[0]);
     }
-    float level = fmaxf(1 - g_dark, 0.07f) * (g_fire_power + g_sun_power + g_num_spots > 0 ? 1 : 1.25f);
+    float level = fmaxf(1 - g_dark, 0.07f) * (g_fire_power + g_sun_power > 0 ? 1 : 1.25f - 0.25f * fminf(lit, 1));
     if (night) glUniform3f(Loc(g_prog, "ambient"), 0.62f * level, 0.60f * level, 0.70f * level);
     else glUniform3f(Loc(g_prog, "ambient"), 0.70f * level, 0.66f * level, 0.66f * level);
     glUniform1i(Loc(g_prog, "outdoor"), g_world);
@@ -2655,16 +3156,20 @@ void Room3D_Render(int drawable_width, int drawable_height,
     glUseProgram(g_blur_prog);
     Blur(0, g_scene_tex, IntMax(w / 2, 1), IntMax(h / 2, 1));
     Blur(2, g_blur_tex[1], IntMax(w / 4, 1), IntMax(h / 4, 1));
+    float focus = (eye[1] - 10 - g_cam_y) * sinf(kPitch) + (eye[2] - g_focus_z) * cosf(kPitch);
+    const float *range = g_world ? kFocusWorld : g_th == 32 ? kFocusSmall : kFocusLarge;
+    bool misty = !g_world && g_mist > 0 && g_mist_prog;
+    if (misty) DrawMist(w, h, eye, 1 / fy, focus, range);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, w, h);
     glUseProgram(g_post_prog);
+    glUniform1f(Loc(g_post_prog, "misty"), misty);
+    BindTexture(5, misty ? g_mist_tex : 0);
     BindTexture(3, g_blur_tex[3]);
     BindTexture(2, g_blur_tex[1]);
     BindTexture(1, g_scene_depth);
     BindTexture(0, g_scene_tex);
-    float focus = (eye[1] - 10 - g_cam_y) * sinf(kPitch) + (eye[2] - g_focus_z) * cosf(kPitch);
     glUniform4f(Loc(g_post_prog, "lens"), kNear, kFar, focus, g_fade);
-    const float *range = g_world ? kFocusWorld : g_th == 32 ? kFocusSmall : kFocusLarge;
     glUniform2f(Loc(g_post_prog, "range"), range[0], range[1]);
     glUniform1f(Loc(g_post_prog, "rim"), g_world ? 0.75f : 0.0f);
     float cw = m[3] * g_link_at[0] + m[7] * g_link_at[1] + m[11] * g_link_at[2] + m[15];
@@ -2674,6 +3179,7 @@ void Room3D_Render(int drawable_width, int drawable_height,
                 g_veil, (float)w / h);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     // the next frame must not read what it draws to
+    BindTexture(5, 0);
     BindTexture(3, 0);
     BindTexture(2, g_shadow_tex[1]);
     BindTexture(1, g_shadow_tex[0]);

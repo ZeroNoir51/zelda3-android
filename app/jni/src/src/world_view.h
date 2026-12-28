@@ -14,6 +14,7 @@ struct Ppu;
 typedef struct WorldPiece {
   int16 x, y;       // in world pixels
   uint8 size, who;  // 8 or 16; index of the figure it belongs to
+  bool shadow;      // drawn with the usual shadow of the game
   uint8 px[256];    // sprite colors, 16 per row; 0 is see-through
 } WorldPiece;
 
@@ -21,8 +22,10 @@ typedef struct WorldFigure {
   uint16 blk;       // its place in the list of the game
   int16 x, y;       // where it is drawn
   bool active;      // the game has it right now
+  bool apart;       // and yet it is drawn from here: it is over the edge of the screen of the game
   bool gone;        // beaten or taken
   bool saved;       // the game had it before; as it was then is in |slot|
+  bool kept;        // the pieces are of what is in |slot|
   uint8 slot[42];
 } WorldFigure;
 
@@ -51,6 +54,7 @@ enum {
   kWorldTiles = 512,  // tiles per side
   // things that stand on the ground
   kWorldTree = 1, kWorldHouse, kWorldBlock, kWorldSmall, kWorldRock, kWorldPost, kWorldSlab,
+  kWorldStump,
 };
 // For the 3d view, once the outdoors is on the screen and all is worked out:
 // height at every tile, in pixels. NULL until then.
@@ -64,5 +68,10 @@ void World_DrawTile(uint8 *px, int stride, int tx, int ty, uint16 e, const uint8
 void World_FollowFigures(void);
 // The |i|th area there is, whose figures may be shown; NULL after the last one.
 const WorldArea *World_FiguresAt(int i);
+// Whether the sprite in slot |k| is drawn as a figure instead of the pieces the
+// game puts on its screen: past the edges it leaves some out.
+bool World_IsApart(int k);
+// The 128 sprite colors an area has at the moment.
+const uint16 *World_SpriteColors(const WorldArea *a);
 
 #endif  // ZELDA3_WORLD_VIEW_H_

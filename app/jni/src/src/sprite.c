@@ -1,4 +1,5 @@
 #include "sprite.h"
+#include "oam_owner.h"
 #include "dungeon.h"
 #include "hud.h"
 #include "load_gfx.h"
@@ -1121,7 +1122,9 @@ void Sprite_Main() {  // 868328
     drag_player_x = drag_player_y = 0;
   Oam_ResetRegionBases();
   Garnish_ExecuteUpperSlots();
+  OamOwner_Begin(kOwner_Follower);
   Follower_Main();
+  OamOwner_End();
   byte_7E0FB2 = flag_is_sprite_to_pick_up;
   flag_is_sprite_to_pick_up = 0;
   HIBYTE(dungmap_var8) = 0x80;
@@ -1140,7 +1143,9 @@ void Sprite_Main() {  // 868328
   archery_game_out_of_arrows = 0;
   for (int i = 15; i >= 0; i--) {
     cur_object_index = i;
+    OamOwner_Begin(kOwner_Sprite + i);
     Sprite_ExecuteSingle(i);
+    OamOwner_End();
   }
   Garnish_ExecuteLowerSlots();
   byte_7E069E[0] = byte_7E069E[1] = 0;
@@ -4134,8 +4139,11 @@ void ExecuteCachedSprites() {  // 9de9da
   }
   for (int i = 15; i >= 0; i--) {
     cur_object_index = i;
-    if (alt_sprite_state[i])
+    if (alt_sprite_state[i]) {
+      OamOwner_Begin(kOwner_Cached + i);
       UncacheAndExecuteSprite(i);
+      OamOwner_End();
+    }
   }
 }
 

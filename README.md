@@ -28,7 +28,7 @@ The game itself is controller only, but the bottom screen has full touch control
 
 This fork can show the game as a small 3D scene, in the style of "HD-2D": houses, caves, the castle, its sewers and the whole outdoors, with light, shadows and depth of field. It is all built on the device from your own ROM; the game itself plays as before. The 2D/3D button on the second screen switches between both views, and `Room3D` in zelda3.ini sets the one to start with.
 
-Known gaps: most dungeons are still 2D and the Skull Woods have broken pieces. Only tested on the AYN Thor.
+Known gaps: most dungeons are still 2D and the Skull Woods have broken pieces. Only the first test versions were tried on a device, the AYN Thor. See [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
 ## Settings
 

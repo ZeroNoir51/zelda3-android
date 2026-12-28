@@ -1,4 +1,5 @@
 #include "player_oam.h"
+#include "oam_owner.h"
 #include "zelda_rtl.h"
 #include "variables.h"
 #include "snes/snes_regs.h"
@@ -759,7 +760,15 @@ void CalculateSwordHitBox() {  // 879e63
   player_oam_x_offset = kSwordOamXOffs[i];
 }
 
+static void LinkOam_Draw(void);
+
 void LinkOam_Main() {  // 8da18e
+  OamOwner_Begin(kOwner_Link);
+  LinkOam_Draw();
+  OamOwner_End();
+}
+
+static void LinkOam_Draw(void) {
   uint16 y_coord_backup = link_y_coord;
 
   if (submodule_index == 18 || submodule_index == 19) {

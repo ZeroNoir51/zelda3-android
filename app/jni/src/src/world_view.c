@@ -58,6 +58,7 @@ static int CapturePieces(int k, int runs, int who, WorldPiece *out, int max) {
     q->x = BG2HOFS_copy2 + o->x - (ext & 1 ? 256 : 0);
     q->y = BG2VOFS_copy2 + o->y;
     q->size = size, q->who = who;
+    q->shadow = !(o->flags & 1) && (o->charnum == 0x6c || o->charnum == 0x38);
     n++;
   }
   return n;
@@ -118,8 +119,22 @@ static void FreezeFigure(WorldArea *a, int who, int k) {
 }
 
 static int g_figures_of = -1;  // the area whose figures the game has
+static bool g_apart[16];
+
+bool World_IsApart(int k) {
+  return g_apart[k];
+}
+
+// The game leaves out pieces above and below its screen, and far to the sides
+// all of them, but the 3d view shows more than that.
+static bool IsOverEdge(int k) {
+  int x = (int16)((sprite_x_lo[k] | sprite_x_hi[k] << 8) - BG2HOFS_copy2);
+  int y = (int16)((sprite_y_lo[k] | sprite_y_hi[k] << 8) - BG2VOFS_copy2);
+  return y - sprite_z[k] < 24 || y > 192 || x < -40 || x > 280;
+}
 
 void World_FollowFigures(void) {
+  memset(g_apart, 0, sizeof(g_apart));
   if (g_dark < 0 || player_is_indoors) return;
   // which that is isn't clear from the screen between two areas
   int head = GetOverworldAreaHead((sprcoll_y_base >> 9) * 8 + (sprcoll_x_base >> 9) & 63);
@@ -144,7 +159,7 @@ void World_FollowFigures(void) {
     }
     if (k >= 0 && sprite_state[k] == 8) continue;  // not ready yet
     bool was = f->active;
-    f->active = k >= 0;
+    f->active = k >= 0, f->apart = false;
     f->gone = k < 0 && *loaded & bit;
     if (k < 0) {
       if (was && !f->gone && f->saved) {  // too far away
@@ -163,9 +178,15 @@ void World_FollowFigures(void) {
           g_ram[0xd00 + j * 16 + k] = f->slot[j];
     }
     if (sprite_state[k] == 9) {
-      for (int j = 0; j < 42; j++) f->slot[j] = g_ram[0xd00 + j * 16 + k];
+      bool same = f->saved && was;
+      for (int j = 0; j < 42; j++) {
+        uint8 v = g_ram[0xd00 + j * 16 + k];
+        same &= f->slot[j] == v, f->slot[j] = v;
+      }
       f->saved = a->lived = true;
-      if (leaving) FreezeFigure(a, i, k);
+      f->apart = g_apart[k] = !submodule_index && IsOverEdge(k);
+      if (leaving || (f->apart && !(same && f->kept))) FreezeFigure(a, i, k), f->kept = true;
+      else if (!f->apart && !same) f->kept = false;
     }
   }
 }
@@ -183,6 +204,30 @@ const WorldArea *World_FiguresAt(int i) {
     if (g_areas[h].ready && GetOverworldAreaHead(h) == h && g_areas[h].num_pieces && i-- == 0)
       return &g_areas[h];
   return NULL;
+}
+
+const uint16 *World_SpriteColors(const WorldArea *a) {
+  static uint16 out[128];
+  static int8 diff[128][3];
+  static uint32 frame;
+  if (!g_zenv.ppu || g_dark < 0) return a->sprite_pal;
+  const uint16 *now = g_zenv.ppu->cgram + 128, *base = g_areas[g_cur].sprite_pal;
+  if (!g_moving && a == &g_areas[g_cur]) return now;
+  if (!g_moving && frame != g_frame) {  // as LivePalette
+    frame = g_frame;
+    for (int i = 0; i < 128; i++)
+      for (int s = 0; s < 3; s++)
+        diff[i][s] = (now[i] >> s * 5 & 31) - (base[i] >> s * 5 & 31);
+  }
+  for (int i = 0; i < 128; i++) {
+    int c = 0;
+    for (int s = 0; s < 15; s += 5) {
+      int v = (a->sprite_pal[i] >> s & 31) + diff[i][s / 5];
+      c |= (v < 0 ? 0 : v > 31 ? 31 : v) << s;
+    }
+    out[i] = c;
+  }
+  return out;
 }
 
 static bool IsMountain(int head);

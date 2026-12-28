@@ -1,4 +1,5 @@
 #include "zelda_rtl.h"
+#include "oam_owner.h"
 #include "world_view.h"
 #include "variables.h"
 #include "misc.h"
@@ -277,6 +278,7 @@ static void ZeldaRunGameLoop() {
   frame_counter++;
   g_spotlight_ext_active = false;
   ClearOamBuffer();
+  OamOwner_NewFrame();
   Module_MainRouting();
   NMI_PrepareSprites();
   nmi_boolean = 0;
@@ -414,6 +416,7 @@ static void LoadSnesState(SaveLoadFunc *func, void *ctx) {
   // Do the actual loading
   ZeldaApuLock();
   InternalSaveLoad(func, ctx);
+  OamOwner_Forget();
   memcpy(g_zenv.ram + 0x1DBA0, g_zenv.ram + 0x1b00, 224 * 2); // hdma table was moved
 
   ZeldaRestoreMusicAfterLoad_Locked(false);

@@ -1,4 +1,5 @@
 #include "nmi.h"
+#include "oam_owner.h"
 #include "zelda_rtl.h"
 #include "variables.h"
 #include "messaging.h"
@@ -223,6 +224,7 @@ void NMI_DoUpdates() {  // 8089e0
   flag_update_cgram_in_nmi = 0;
 
   memcpy(g_zenv.ppu->oam, &g_ram[0x800], 0x220);
+  OamOwner_Show();
 
   if (nmi_load_bg_from_vram) {
     const uint8 *p;

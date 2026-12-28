@@ -21,6 +21,8 @@ static uint16 g_wmap[kWRows][kWCols], g_wfill[kWRows][kWCols];
 static uint8 g_wkind[kWRows][kWCols];
 static int16 g_wfoot[kWRows][kWCols];    // row where the thing on this tile touches the ground
 static uint8 g_wcap[kWRows][kWCols];     // how far up it goes before leaning back
+// Whether what stands on this row goes on across this line between two columns.
+static bool g_wjoined[kWRows + 1][kWCols + 1];
 static const float *g_heights;
 
 // Height at a corner between tiles.
@@ -48,7 +50,7 @@ static bool ShouldDrawWorld(void) {
 
 // How a thing rises from its foot: straight up at first, then leaning back.
 static float RiseOf(int kind, int cap, float s) {
-  static const float kLean[] = { 0, 0, 0.45f, 0, 0, 0, 0, 0 };
+  static const float kLean[] = { 0, 0, 0.45f, 0, 0, 0, 0, 0, 0 };
   if (kind == kWorldTree) return cap * (1 - expf(-s / cap));  // round, without a fold
   return s <= cap ? s : cap + fminf((s - cap) * kLean[kind], 50);
 }
@@ -74,9 +76,23 @@ static uint16 FindFill(int x, int y) {
   return last;
 }
 
+// The stumps of the big trees use tiles from among those of the houses.
+static void FindStumps(void) {
+  static const uint8 kStump[4][4] = { {0xcb, 0xcc, 0xcc, 0xcb}, {0xdb, 0xdc, 0xdc, 0xdb}, {0xeb, 0xec, 0xec, 0xeb}, {0xfb, 0xfc, 0xfc, 0xfb} };
+  for (int y = 0; y < kWRows - 3; y++) {
+    for (int x = 0; x < kWCols - 3; x++) {
+      int n = 0;
+      while (n < 16 && g_wmap[y + n / 4][x + n % 4] != 0xffff && (g_wmap[y + n / 4][x + n % 4] & 0x1ff) == kStump[n / 4][n % 4]) n++;
+      if (n == 16)
+        for (int i = 0; i < 16; i++) g_wkind[y + i / 4][x + i % 4] = kWorldStump;
+    }
+  }
+}
+
 static void FindThings(void) {
-  static const uint8 kCap[] = { 0, 72, 28, 28, 16, 32, 16, 12 };
+  static const uint8 kCap[] = { 0, 72, 28, 28, 16, 32, 16, 12, 12 };
   static uint8 run[kWRows][kWCols];
+  FindStumps();
   // slabs have a rim drawn with other tiles
   for (int pass = 0; pass < 3; pass++) {
     for (int y = 1; y < kWRows - 1; y++) {
@@ -140,6 +156,54 @@ static void FindThings(void) {
   }
 }
 
+// A house stands on the row in the middle of all those its columns end on. What comes out further, like the steps
+// of a door, does so only below that row; what ends a bit higher is a rounded corner.
+static void LevelHouses(void) {
+  for (int y = 0; y < kWRows; y++) {
+    for (int x = 0; x < kWCols; x++) {
+      if (g_wkind[y][x] != kWorldHouse) continue;
+      int end = x, main = 0;
+      while (end < kWCols && g_wkind[y][end] == kWorldHouse) end++;
+      static uint8 count[kWRows + 1];
+      memset(count, 0, sizeof(count));
+      for (int i = x; i < end; i++) count[g_wfoot[y][i]]++;
+      for (int n = count[0]; n * 2 < end - x; n += count[main]) main++;
+      for (int i = x; i < end; i++)
+        if (abs(g_wfoot[y][i] - main) <= 4) g_wfoot[y][i] = main;
+      x = end;
+    }
+  }
+}
+
+static void JoinThings(void) {
+  memset(g_wjoined, 0, sizeof(g_wjoined));
+  for (int y = 0; y < kWRows; y++)
+    for (int x = 1; x < kWCols; x++)
+      if (g_wkind[y][x] && g_wkind[y][x] == g_wkind[y][x - 1] && g_wfoot[y][x] == g_wfoot[y][x - 1])
+        g_wjoined[g_wfoot[y][x]][x] = true;
+}
+
+// Height of the ground at the left or right end of a column that stands on row |foot|.
+// Neighbors have to agree, or the ground shows between them.
+static float BaseAt(int x, int side, int foot) {
+  float y = (g_wy + foot) * 8 + 2, h = WorldHeight((g_wx + x) * 8 + 4, y);
+  return g_wjoined[foot][x + side] ? (h + WorldHeight((g_wx + x) * 8 + (side ? 12 : -4), y)) * 0.5f : h;
+}
+
+// Height of a house that stands on row |foot|, at a corner between its tiles.
+static float HouseAt(int cx, int cy, int foot) {
+  float sum = 0;
+  int n = 0;
+  for (int i = 0; i < 4; i++) {
+    int x = cx - (i & 1), y = cy - (i >> 1);
+    if (x < 0 || y < 0 || x >= kWCols || y >= kWRows || g_wkind[y][x] != kWorldHouse) continue;
+    int f = g_wfoot[y][x];
+    if (abs(f - foot) <= 4)
+      sum += BaseAt(x, i & 1, f) + RiseOf(kWorldHouse, g_wcap[y][x], (f - cy) * 8), n++;
+  }
+  return n ? sum / n : 0;
+}
+
 static void EmitGround(int x, int y) {
   float p[4][3];
   static const uint8 kCorner[4][2] = { {0, 0}, {1, 0}, {1, 1}, {0, 1} };
@@ -160,24 +224,110 @@ static void EmitGround(int x, int y) {
   Quad(q, t, (float[4]){ 1, 1, 1, 1 });
 }
 
+// Treetops grow together, but each column finds its own foot. For them to be one
+// surface, without tears, the corners are shared: each takes the height the tiles
+// around it agree on, and what is left of a step is spread over its neighbors.
+static float g_wtop[kWRows + 1][kWCols + 1];
+// For the light they are as round as one tree alone, whatever the spreading did:
+// how much each corner faces up.
+static float g_wup[kWRows + 1][kWCols + 1];
+
+static void JoinTrees(void) {
+  static uint8 fixed[kWRows + 1][kWCols + 1];  // 0: no tree here; 1: may move; 2: stands on the ground
+  static float next[kWRows + 1][kWCols + 1], most[kWRows + 1][kWCols + 1];
+  const uint8 *attr = GetMap8toTileAttr();
+  for (int i = 0; i < (kWRows + 1) * (kWCols + 1); i++) most[0][i] = 1e6f;
+  // Link can walk right below this one: it leans back from there, to stay behind him
+  for (int y = 0; y < kWRows - 2; y++) {
+    for (int x = 0; x < kWCols; x++) {
+      if (g_wkind[y][x] != kWorldTree || g_wkind[y + 1][x] || g_wmap[y + 1][x] == 0xffff || attr[g_wmap[y + 1][x] & 0x1ff]) continue;
+      // where two areas meet the drawings are just cut off
+      if (World_AreaAt((g_wx + x) * 8, (g_wy + y) * 8) != World_AreaAt((g_wx + x) * 8, (g_wy + y + 1) * 8)) continue;
+      float ground = WorldHeight((g_wx + x) * 8 + 4, (g_wy + y + 1) * 8 + 2);
+      for (int d = 0; d < 6 && y + 1 - d >= 0; d++)
+        for (int i = 0; i < 2; i++)
+          most[y + 1 - d][x + i] = fminf(most[y + 1 - d][x + i], ground + d * 8);
+    }
+  }
+  for (int y = 0; y <= kWRows; y++) {
+    for (int x = 0; x <= kWCols; x++) {
+      float sum = 0, up = 0;
+      int n = 0, stands = 0;
+      for (int i = 0; i < 4; i++) {
+        int tx = x - (i & 1), ty = y - (i >> 1);
+        if (tx < 0 || ty < 0 || tx >= kWCols || ty >= kWRows || g_wkind[ty][tx] != kWorldTree) continue;
+        int foot = g_wfoot[ty][tx];
+        sum += WorldHeight((g_wx + tx) * 8 + 4, (g_wy + foot) * 8 + 2) + RiseOf(kWorldTree, g_wcap[ty][tx], (foot - y) * 8);
+        float rise = 8 * expf(-(foot - y) * 8.0f / g_wcap[ty][tx]), back = (8 - rise) * kDepthScale;
+        up += back / sqrtf(back * back + rise * rise * kHeightScale * kHeightScale);
+        n++, stands += foot == y;
+      }
+      fixed[y][x] = !n ? 0 : stands == n ? 2 : 1;
+      g_wup[y][x] = n ? up / n : 0;
+      g_wtop[y][x] = n ? fminf(sum / n, most[y][x]) : 0;
+    }
+  }
+  for (int pass = 0; pass < 10; pass++) {
+    memcpy(next, g_wup, sizeof(next));
+    for (int y = 0; y <= kWRows; y++)
+      for (int x = 1; x < kWCols; x++)
+        if (fixed[y][x] == 1 && fixed[y][x - 1] && fixed[y][x + 1])
+          next[y][x] = g_wup[y][x] * 0.5f + (g_wup[y][x - 1] + g_wup[y][x + 1]) * 0.25f;
+    memcpy(g_wup, next, sizeof(next));
+    memcpy(next, g_wtop, sizeof(next));
+    for (int y = 0; y <= kWRows; y++) {
+      for (int x = 1; x < kWCols; x++) {
+        if (fixed[y][x] != 1 || !fixed[y][x - 1] || !fixed[y][x + 1]) continue;
+        next[y][x] = fminf(g_wtop[y][x] * 0.5f + (g_wtop[y][x - 1] + g_wtop[y][x + 1]) * 0.25f, most[y][x]);
+      }
+    }
+    memcpy(g_wtop, next, sizeof(next));
+  }
+}
+
+static void EmitTree(int x, int y) {
+  static const uint8 kCorner[4][2] = { {0, 0}, {1, 0}, {1, 1}, {0, 1} };
+  float p[4][3], t[4][2], up[4];
+  for (int i = 0; i < 4; i++) {
+    int cx = kCorner[i][0], cy = kCorner[i][1];
+    float h = g_wtop[y + cy][x + cx];
+    p[i][0] = (g_wx + x + cx) * 8, p[i][1] = h * kHeightScale, p[i][2] = ((g_wy + y + cy) * 8 + h) * kDepthScale;
+    t[i][0] = x * 8 + (cx ? 7.96f : 0.04f), t[i][1] = y * 8 + (cy ? 7.96f : 0.04f);
+    up[i] = 2 + g_wup[y + cy][x + cx];  // above 2: see the shader
+  }
+  Quad(p, t, up);
+}
+
 static void EmitThing(int x, int y) {
   int kind = g_wkind[y][x], foot = g_wfoot[y][x];
-  float base = WorldHeight((g_wx + x) * 8 + 4, (g_wy + foot) * 8 + 2);
+  if (kind == kWorldTree) {
+    EmitTree(x, y);
+    return;
+  }
   float s1 = (foot - y) * 8, s0 = s1 - 8, h1 = RiseOf(kind, g_wcap[y][x], s1), h0 = RiseOf(kind, g_wcap[y][x], s0);
-  float x0 = (g_wx + x) * 8, x1 = x0 + 8, line = (g_wy + foot) * 8 + base;
-  float z1 = (line - s1 + h1) * kDepthScale, z0 = (line - s0 + h0) * kDepthScale;
-  float t1 = (base + h1) * kHeightScale, t0 = (base + h0) * kHeightScale, u = x * 8, v = y * 8;
-  Quad((float[4][3]){ {x0, t1, z1}, {x1, t1, z1}, {x1, t0, z0}, {x0, t0, z0} },
-       (float[4][2]){ {u + 0.04f, v + 0.04f}, {u + 7.96f, v + 0.04f}, {u + 7.96f, v + 7.96f}, {u + 0.04f, v + 7.96f} }, (float[4]){ 1, 1, 1, 1 });
+  float x0 = (g_wx + x) * 8, x1 = x0 + 8, u = x * 8, v = y * 8;
+  float base[2], t1[2], t0[2], z1[2], z0[2];
+  for (int i = 0; i < 2; i++) {
+    base[i] = BaseAt(x, i, foot);
+    float a = base[i] + h1, b = base[i] + h0;
+    if (kind == kWorldHouse) a = HouseAt(x + i, y, foot), b = HouseAt(x + i, y + 1, foot);
+    z1[i] = ((g_wy + y) * 8 + a) * kDepthScale, z0[i] = ((g_wy + y + 1) * 8 + b) * kDepthScale;
+    t1[i] = a * kHeightScale, t0[i] = b * kHeightScale;
+  }
+  // the light takes it for level, whatever the ground does: above 2, see the shader
+  float rise = h1 - h0, back = (8 - rise) * kDepthScale;
+  float up = 2 + back / sqrtf(back * back + rise * rise * kHeightScale * kHeightScale);
+  Quad((float[4][3]){ {x0, t1[0], z1[0]}, {x1, t1[1], z1[1]}, {x1, t0[1], z0[1]}, {x0, t0[0], z0[0]} },
+       (float[4][2]){ {u + 0.04f, v + 0.04f}, {u + 7.96f, v + 0.04f}, {u + 7.96f, v + 7.96f}, {u + 0.04f, v + 7.96f} }, (float[4]){ up, up, up, up });
   // the sides of what is more than a front
   if (kind != kWorldHouse && kind != kWorldBlock && kind != kWorldSlab) return;
-  if (z0 - z1 < 0.5f) return;
-  if (kind == kWorldBlock && g_wcap[y][x] != 28) return;  // narrow: a statue, a stump
-  for (int side = 0; side < 2; side++) {
-    int nx = side ? x + 1 : x - 1;
+  if (back < 0.5f) return;
+  if (kind == kWorldBlock && g_wcap[y][x] != 28) return;  // narrow: a statue
+  for (int i = 0; i < 2; i++) {
+    int nx = i ? x + 1 : x - 1;
     if (nx < 0 || nx >= kWCols || g_wkind[y][nx]) continue;
-    float sx = side ? x1 : x0, su = side ? u + 3.5f : u + 4.5f, low = base * kHeightScale;
-    Quad((float[4][3]){ {sx, t1, z1}, {sx, t0, z0}, {sx, low, z0}, {sx, low, z1} },
+    float sx = i ? x1 : x0, su = i ? u + 3.5f : u + 4.5f, low = base[i] * kHeightScale;
+    Quad((float[4][3]){ {sx, t1[i], z1[i]}, {sx, t0[i], z0[i]}, {sx, low, z0[i]}, {sx, low, z1[i]} },
          (float[4][2]){ {su, v + 0.5f}, {su, v + 7.5f}, {su, v + 7.5f}, {su, v + 0.5f} }, (float[4]){ 0.75f, 0.75f, 0.5f, 0.5f });
   }
 }
@@ -229,6 +379,16 @@ static void PaintWorld(const uint8 lut[3][32]) {
       for (int i = 0; i < 64; i++) {
         uint8 *d = px + (i >> 3) * kStride + (i & 7) * 4;
         if (d[3] == 254 || !memcmp(d, ground, 3)) memcpy(d, ground, 3), d[3] = 1;
+      }
+      if (g_wkind[y][x] != kWorldStump) continue;
+      // nor is the shadow around the roots, the only green there is
+      uint8 plain[3][32], raw[8 * 32];
+      for (int i = 0; i < 96; i++) plain[i / 32][i % 32] = i % 32;
+      World_DrawTile(raw, 32, g_wx + x, g_wy + y, g_wmap[y][x], plain);
+      for (int i = 0; i < 64; i++) {
+        uint8 *d = px + (i >> 3) * kStride + (i & 7) * 4;
+        if (d[3] == 1 || raw[i * 4 + 1] <= raw[i * 4]) continue;
+        memcpy(d + kWRows * 8 * kStride, d, 3), d[3] = 1;
       }
     }
   }
@@ -362,6 +522,9 @@ static void CaptureWorld(int width, int height, uint32 render_flags, bool was_wo
   last_sum = sum;
   if (changed) {
     FindThings();
+    JoinTrees();
+    LevelHouses();
+    JoinThings();
     for (int j = 0; j < kWRows; j++)
       for (int i = 0; i < kWCols; i++)
         if (g_wkind[j][i]) g_wfill[j][i] = FindFill(i, j);
