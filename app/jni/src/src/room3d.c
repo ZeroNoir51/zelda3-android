@@ -92,6 +92,7 @@ static float g_charge, g_charge_full;           // of the sword; full: ready to 
 static float g_sword[7];                        // where it is: x, h, z, half its length and thickness, direction
 static struct { float x, h, z, size; int cell; } g_blade[8];  // its pieces
 static int g_num_blade;
+static float g_sword_way;                       // how much nearer to the eye it is drawn
 static int g_spin = -1;                         // frames since the spin began
 static float g_link_at[3];                      // middle of Link
 static float g_veil;                            // how far the rest is hidden while it is ready
@@ -1498,6 +1499,58 @@ static bool FindDoorway(int x, int y, float *edge, float *floor) {
   return true;
 }
 
+// The railings around the sunken floors are drawn from above, and nobody is ever
+// over them.
+static bool IsRailing(int tx, int tz) {
+  if (tx < 0 || tz < 0 || tx >= g_tw || tz >= g_th) return false;
+  const RoomObj *o = OwnerOf(tx, tz);
+  return o && (o->kind == 0x22 || o->kind == 0x69 || o->kind == 0x8a) && g_attr[tz][tx] == 2;
+}
+
+// Takes from a piece of a figure what a railing next to him or before him hides.
+// (x, h, z) is the upper left corner of the piece, |foot| the line he stands on.
+static void HideByRailing(uint8 *cell, int size, float x, float h, float z, float stretch, float foot) {
+  int tx = (int)x >> 3, tz = (int)foot >> 3, near = -1;
+  for (int i = 0; i < 9 * 7 && near < 0; i++)
+    if (IsRailing(tx + i % 9 - 3, tz + i / 9 - 5)) near = i;
+  if (near < 0) return;
+  int nx = tx + near % 9 - 3, nz = tz + near / 9 - 5;
+  float top = fmaxf(fmaxf(g_ground[nz][nx], g_ground[nz][nx + 1]), fmaxf(g_ground[nz + 1][nx], g_ground[nz + 1][nx + 1])), eye[3];
+  CameraEye(eye);
+  for (int i = 0; i < size * size; i++) {
+    uint8 *px = &cell[(i / size * kAtlasW + i % size) * 4];
+    if (!px[3]) continue;
+    // the spot of the floor behind this pixel
+    float t = (eye[1] - top) / (eye[1] - h + (i / size + 0.5f) * stretch);
+    int rx = (int)floorf(eye[0] + (x + i % size + 0.5f - eye[0]) * t) >> 3, rz = (int)floorf(eye[2] + (z - eye[2]) * t) >> 3;
+    if (!IsRailing(rx, rz)) continue;
+    while (IsRailing(rx, rz + 1)) rz++;
+    if (rz * 8 + 8 > foot) px[3] = 0;  // one that ends before that is behind him
+  }
+}
+
+static bool IsWallAt(float x, float h, float z);  // see room3d_world.inc
+
+// How far something can be brought towards the eye without getting before a wall.
+static float FreeWay(float x, float h, float z) {
+  enum { kFar = 30 };  // passes over a pot or a rock
+  float eye[3], d[3], len;
+  CameraEye(eye);
+  d[0] = eye[0] - x, d[1] = eye[1] - h, d[2] = eye[2] - z, len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+  for (int t = 3; t <= kFar; t += 3)
+    if (IsWallAt(x + d[0] / len * t, h + d[1] / len * t, z + d[2] / len * t)) return t - 3;
+  return kFar;
+}
+
+// Moves a corner that much nearer to the eye. It is seen at the same place.
+static void BringNearer(Vtx *v, float way) {
+  float eye[3], dx, dy, dz;
+  CameraEye(eye);
+  dx = eye[0] - v->x, dy = eye[1] - v->y, dz = eye[2] - v->z;
+  float k = way / sqrtf(dx * dx + dy * dy + dz * dz);
+  v->x += dx * k, v->y += dy * k, v->z += dz * k;
+}
+
 static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
   static const uint8 kSizes[8][2] = { {8,16},{8,32},{8,64},{16,32},{16,64},{32,64},{16,32},{16,32} };
   Ppu *ppu = g_zenv.ppu;
@@ -1718,6 +1771,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     g_link_at[0] = lx + 8, g_link_at[1] = base[g] + 12 * stretch, g_link_at[2] = line[g];
   }
   g_num_blade = 0;
+  int blade_vtx[countof(g_blade)][2], num_blade_vtx = 0;
   double blade[6] = { 0 };  // sums over the pixels of the sword
   float sword_z = 0;
   for (int n = 0; n < 256; n++) {
@@ -1737,6 +1791,11 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     float h1 = base[g] + (foot[g] - pc[i].y) * stretch, h0 = h1 - s * stretch;
     // lower entries are drawn over higher ones
     float z = line[g] - 2 + (128 - i) * 0.02f;
+    if (!g_world && !pc[i].flame && !sword[i]) {
+      int air = pc[i].who >= kOwner_Sprite && pc[i].who < kOwner_Ancilla ? own->at[pc[i].who].z : (uint8)link_z_coord;
+      if (air <= 8 || air >= 0xf0)
+        HideByRailing(g_atlas_px + ((i >> 4) * 16 * kAtlasW + (i & 15) * 16) * 4, pc[i].size, pc[i].x, h1, z, stretch, foot[g]);
+    }
     float x0 = pc[i].x, k = 1;
     if (!pc[i].flame && h0 < base[g] - (s > 8 ? 6 : 0.5f)) {  // the big ones often end in empty rows
       // a blade that points at the viewer would sink into the floor: bring it
@@ -1764,6 +1823,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
         g_blade[g_num_blade].size = s * k, g_blade[g_num_blade++].cell = i;
       }
       shade += 0.8f * g_charge + 0.5f * g_charge_full;
+      if (num_blade_vtx < countof(g_blade)) blade_vtx[num_blade_vtx][0] = g_nvtx, blade_vtx[num_blade_vtx++][1] = g_nvtx + 6;
     }
     FrontQuad(x0, x0 + s * k, z, h0, h1, u, u + s, v, v1, shade, shade);
   }
@@ -1777,6 +1837,10 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     g_sword[0] = x, g_sword[1] = h, g_sword[2] = sword_z;
     g_sword[3] = 1.75 * sqrt((xx + hh) * 0.5 + d), g_sword[4] = 1.75 * sqrt(fmax((xx + hh) * 0.5 - d, 0));
     g_sword[5] = dx, g_sword[6] = dh;
+    // nothing but walls comes before it; held up, it is behind him anyway
+    g_sword_way = dh > 0.5f ? 0 : fminf(FreeWay(x, h, sword_z), FreeWay(x + dx * 8, h + dh * 8, sword_z));
+    for (int i = 0; i < num_blade_vtx; i++)
+      for (int j = blade_vtx[i][0]; j < blade_vtx[i][1]; j++) BringNearer(&g_vtx[j], g_sword_way);
   }
   g_sprite_end = g_nvtx;
 
@@ -1851,6 +1915,7 @@ static void ChargeGlow(float x, float h, float z, float w, float t, float power)
 
 static void BuildCharge(void) {
   float x = g_sword[0], h = g_sword[1];
+  int first = g_nvtx;
   if (g_charge >= 0.03f && g_sword[3] > 0) {
     // the light follows the outline of the blade: its pieces once more, with room
     // around them, and the shader spreads what is in them
@@ -1863,6 +1928,7 @@ static void BuildCharge(void) {
       FrontQuad(bx - e, bx + n + e, behind ? g_blade[i].z + 0.006f : g_sword[2] + 3 + i * 0.02f, bh - (n + e) * up, bh + e * up, u - e, u + n + e, v - e, v + n + e, p, p);
     }
   }
+  for (int i = first; i < g_nvtx; i++) BringNearer(&g_vtx[i], g_sword_way);
   enum { kSteps = 40, kSpinFrames = 26 };
   if (g_spin < 0 || g_spin >= kSpinFrames) return;
   // the light that the spin throws around him
@@ -1877,6 +1943,11 @@ static void BuildCharge(void) {
     Quad((float[4][3]){ {g_link_at[0] + c0 * q, y + 4, g_link_at[2] + s0 * q}, {g_link_at[0] + c0 * r, y, g_link_at[2] + s0 * r},
                         {g_link_at[0] + c1 * r, y, g_link_at[2] + s1 * r}, {g_link_at[0] + c1 * q, y + 4, g_link_at[2] + s1 * q} },
          (float[4][2]){ {t0, 0}, {t0, 1}, {t1, 1}, {t1, 0} }, (float[4]){ s, s, s, s });
+    // before everything but walls, and yet behind him where it goes around his back
+    float w0 = FreeWay(g_link_at[0] + c0 * r, y, g_link_at[2] + s0 * r), w1 = FreeWay(g_link_at[0] + c1 * r, y, g_link_at[2] + s1 * r);
+    if (s0 < 0) w0 = fminf(w0, fmaxf((-s0 * q - 3) / cosf(kPitch), 0));
+    if (s1 < 0) w1 = fminf(w1, fmaxf((-s1 * q - 3) / cosf(kPitch), 0));
+    for (int j = g_nvtx - 6; j < g_nvtx; j++) BringNearer(&g_vtx[j], fabsf(g_vtx[j].u - t0) < 1e-5f ? w0 : w1);
   }
 }
 
@@ -2533,6 +2604,13 @@ void Room3D_InitGL(bool opengl_es) {
           // the sweep: brightest at its head and along the edge
           float a = pow(1.0 - uv.x, 1.6) * (0.18 + 0.82 * pow(uv.y, 5.0)) * smoothstep(1.0, 0.93, uv.y) * (-70.0 - shade) * glow;
           color = vec4(mix(vec3(0.25, 0.60, 1.35), vec3(0.9, 1.1, 1.3), pow(uv.y, 9.0) * (1.0 - uv.x)) * a, a * 0.35);
+          return;
+        }
+        if (shade < -59.0) {
+          // waves on the water: one ring after another, light on one side and dark on the other
+          float r = length(uv), fade = (1.0 - smoothstep(0.75, 1.0, r)) * smoothstep(0.05, 0.3, r), power = (-60.0 - shade) * glow;
+          float wave = sin(r * 13.0 - 1.2) * fade, side = 0.65 + 0.35 * dot(uv / max(r, 0.01), vec2(-0.5, -0.86));
+          color = vec4(vec3(0.50, 0.72, 1.0) * max(wave, 0.0) * side * power, max(-wave, 0.0) * 0.45 * power);
           return;
         }
         if (shade < -49.0) {

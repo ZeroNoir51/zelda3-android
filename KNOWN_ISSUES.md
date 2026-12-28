@@ -13,6 +13,10 @@ The list from the first test versions has been worked through. The fixes were ch
 8. Open chest that looked like a solid box.
 10. Torches that you light gave no light.
 11. Figures jumping when the sword is out.
+12. Big rocks drawn as a slanted plate.
+13. Rain on water that looked the same as on the ground.
+14. Charged sword and its trail hidden by chests, pots and other objects.
+15. Link and the soldiers drawn above the railings of the castle.
 
 ## Not faults
 

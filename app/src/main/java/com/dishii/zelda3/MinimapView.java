@@ -37,6 +37,10 @@ import java.util.Map;
  *    (like the game's own menu boxes) with big icons; tapping an item equips.
  *  - Sidebar: hearts and magic on top, the equipped item in a ring (tap =
  *    cycle to the next item), rupees/keys at the bottom.
+ *
+ * On a device with one screen the same view lies over the game instead, as an
+ * overlay: while the game's item menu is open it shows a 2D/3D button and an
+ * OPTIONS button, and the latter opens the settings screen.
  */
 public class MinimapView extends View {
 
@@ -177,6 +181,10 @@ public class MinimapView extends View {
     // had (true/deluxe/opuz/deluxe-opuz) so turning it back on restores it.
     private boolean msuOn, msuOnApplied, msuPack;
     private String msuOnValue = "true";
+    // one-screen devices: the view lies over the game
+    private final boolean overlay;
+    private boolean optionsOpen = false;
+    private final RectF optionsR = new RectF(), closeR = new RectF();
     private int armedRing = 0;          // 1/2 = next items-grid tap assigns Y/X
     private static final String[] PAD_CMD_NAMES = {
         "UP", "DOWN", "LEFT", "RIGHT", "SELECT", "START", "A", "B", "X", "Y", "L", "R",
@@ -257,7 +265,16 @@ public class MinimapView extends View {
     };
 
     public MinimapView(Context context) {
+        this(context, false);
+    }
+
+    public MinimapView(Context context, boolean overlay) {
         super(context);
+        this.overlay = overlay;
+        if (overlay) {
+            tab = TAB_SETTINGS;
+            setVisibility(INVISIBLE);
+        }
         bmp.setFilterBitmap(false);
         stroke.setStyle(Paint.Style.STROKE);
         for (int i = 0; i < plaqueR.length; i++) plaqueR[i] = new RectF();
@@ -397,11 +414,135 @@ public class MinimapView extends View {
         p.setFilterBitmap(false);
     }
 
+    // ================= overlay (one screen) =================
+
+    private static final int MENU_OPEN = 0x010E;   // item menu: module 0x0E, submodule 1
+    private static final long OVERLAY_TICK_MS = 100;
+
+    private final Runnable overlayTick = new Runnable() {
+        @Override
+        public void run() {
+            updateOverlay();
+            if (!nativeBroken && isAttachedToWindow()) postDelayed(this, OVERLAY_TICK_MS);
+        }
+    };
+
+    /** True when another screen already shows the companion UI. */
+    protected boolean hasCompanionScreen() {
+        return false;
+    }
+
+    // Follows the game's item menu. Polled instead of drawn every frame, so the
+    // overlay costs nothing while playing.
+    private void updateOverlay() {
+        boolean show = false;
+        try {
+            show = !assetsBroken && !hasCompanionScreen()
+                    && (GameState.getModule() & 0xFFFF) == MENU_OPEN;
+            if (show && !artReady) show = artReady = loadFont();
+            if (show && getVisibility() != VISIBLE) {
+                // an external screen that went away leaves the game's HUD hidden
+                if (GameState.isHudHidden()) GameState.setHudHidden(false);
+            }
+            pollStateThumbnail();
+        } catch (UnsatisfiedLinkError e) {
+            nativeBroken = true;
+            show = false;
+        }
+        if (!show && optionsOpen) closeOptions();
+        int vis = show ? VISIBLE : INVISIBLE;
+        if (getVisibility() != vis) setVisibility(vis);
+        if (show) invalidate();
+    }
+
+    /** The part of the game's art that the overlay needs: letters and digits. */
+    private boolean loadFont() {
+        if (GameState.getDungeonLayout(0, probeBuf) < 0) return false;   // assets not loaded yet
+        int[] buf = new int[96 * 32];
+        GameState.renderGlyphSheet(buf);
+        glyphs = Bitmap.createBitmap(buf, 96, 32, Bitmap.Config.ARGB_8888);
+        buf = new int[128 * 16];
+        GameState.renderLetterSheet(buf);
+        letters = Bitmap.createBitmap(buf, 128, 16, Bitmap.Config.ARGB_8888);
+        return true;
+    }
+
+    private void closeOptions() {
+        leaveSubPanel();
+        optionsOpen = false;
+        settingsTouch = false;
+    }
+
+    private void drawOverlay(Canvas c, int w, int h) {
+        u = Math.min(w, h) / 720f;
+        if (!artReady || nativeBroken) return;
+        if (optionsOpen) {
+            fill.setColor(Color.argb(150, 0, 0, 0));
+            c.drawRect(0, 0, w, h, fill);
+            float pw = Math.min(w - 32 * u, 900 * u);
+            mapAreaR.set((w - pw) / 2, 16 * u, (w + pw) / 2, h - 16 * u);
+            drawSettingsPanel(c, mapAreaR);
+            closeR.set(mapAreaR.right - 124 * u, mapAreaR.top + 12 * u,
+                    mapAreaR.right - 20 * u, mapAreaR.top + 50 * u);
+            fill.setColor(Color.rgb(28, 28, 28));
+            c.drawRoundRect(closeR, 8 * u, 8 * u, fill);
+            stroke.setStrokeWidth(3 * u); stroke.setColor(COL_GOLD_DARK);
+            c.drawRoundRect(closeR, 8 * u, 8 * u, stroke);
+            drawText(c, "CLOSE", closeR.centerX() - textWidth("CLOSE", 2.2f * u) / 2,
+                    closeR.centerY() - 9 * u, 2.2f * u);
+            return;
+        }
+        // in the margin that a wide picture leaves to the right of the menu
+        float bw = 204 * u, bh = 76 * u, x = w - bw - 16 * u, y = h - bh - 24 * u;
+        optionsR.set(x, y, x + bw, y + bh);
+        drawTabButton(c, optionsR, "OPTIONS", false);
+        if (GameState.hasRoom3d()) {
+            boolean on = GameState.isRoom3d();
+            view3dR.set(x, y - bh - 16 * u, x + bw, y - 16 * u);
+            drawTabButton(c, view3dR, on ? "3D" : "2D", on);
+        } else {
+            view3dR.setEmpty();
+        }
+    }
+
+    // Returns false for touches that belong to the game below.
+    private boolean overlayTouch(MotionEvent ev) {
+        float x = ev.getX(), y = ev.getY();
+        boolean down = ev.getActionMasked() == MotionEvent.ACTION_DOWN;
+        if (nativeBroken) return false;
+        invalidate();
+        if (!optionsOpen) {
+            if (!down) return true;   // rest of a touch that began on a button
+            if (view3dR.contains(x, y)) {
+                toggleRoom3d();
+            } else if (optionsR.contains(x, y)) {
+                msuPack = msuPackPresent();
+                optionsOpen = true;
+            } else {
+                return false;
+            }
+            return true;
+        }
+        if (down && (closeR.contains(x, y) || !mapAreaR.contains(x, y))) {
+            closeOptions();
+            return true;
+        }
+        return panelTouch(ev);
+    }
+
+    private void toggleRoom3d() {
+        boolean on = !GameState.isRoom3d();
+        GameState.setRoom3d(on);
+        updateIni("[Graphics]", "Room3D", on ? "1" : "0");
+        invalidate();
+    }
+
     // ================= draw =================
 
     @Override
     protected void onDraw(Canvas canvas) {
         int w = getWidth(), h = getHeight();
+        if (overlay) { drawOverlay(canvas, w, h); return; }
         if (!logged) { logged = true; Log.i(TAG, "MinimapView first draw " + w + "x" + h); }
 
         int linkX = 0, linkY = 0, area = 0, dungeonInfo = 0, module = 0x09;
@@ -968,6 +1109,11 @@ public class MinimapView extends View {
 
     // ---------- settings ----------
 
+    // Rows about the second screen say nothing on a device with one.
+    private boolean rowShown(int i) {
+        return !overlay || i < 7 || i > 10;
+    }
+
     private void drawSettingsPanel(Canvas c, RectF r) {
         menuBox(c, r, COL_BOX_BORDER);
         if (remapMode) {
@@ -988,7 +1134,8 @@ public class MinimapView extends View {
             hudHidden = GameState.isHudHidden();
             feats = GameState.getFeatures();
         }
-        int n = settingsRowR.length;
+        int n = 0;
+        for (int i = 0; i < settingsRowR.length; i++) if (rowShown(i)) n++;
         float rowH = 76 * u, gap = 18 * u;
         settingsListTop = r.top + 56 * u;
         settingsListBot = r.bottom - 16 * u;
@@ -998,9 +1145,11 @@ public class MinimapView extends View {
         c.save();
         c.clipRect(r.left + 12 * u, settingsListTop, r.right - 12 * u, settingsListBot);
         float y0 = settingsListTop - settingsScroll;
-        for (int i = 0; i < n; i++) {
+        for (int i = 0, at = 0; i < settingsRowR.length; i++) {
             RectF row = settingsRowR[i];
-            row.set(r.left + 28 * u, y0 + i * (rowH + gap), r.right - 28 * u, y0 + i * (rowH + gap) + rowH);
+            if (!rowShown(i)) { row.setEmpty(); continue; }
+            float y = y0 + at++ * (rowH + gap);
+            row.set(r.left + 28 * u, y, r.right - 28 * u, y + rowH);
             if (row.bottom < settingsListTop || row.top > settingsListBot) continue;
             fill.setColor(Color.rgb(28, 28, 28));
             c.drawRoundRect(row, 8 * u, 8 * u, fill);
@@ -1014,7 +1163,7 @@ public class MinimapView extends View {
             else if (i == 3) { label = "LOAD STATE"; v = rowFlash(i, stateFile().exists() ? "" : "EMPTY"); }
             else if (i == 4) { label = "AUTOSAVE"; v = autosave ? "ON" : "OFF"; }
             else if (i == 5) { label = "WIDESCREEN"; v = ws ? "ON" : "OFF"; }
-            else if (i == 6) { label = "CRT TOP SCREEN"; v = crt ? "ON" : "OFF"; }
+            else if (i == 6) { label = overlay ? "CRT FILTER" : "CRT TOP SCREEN"; v = crt ? "ON" : "OFF"; }
             else if (i == 7) { label = "CRT THIS SCREEN"; v = crtBottom ? "ON" : "OFF"; }
             else if (i == 8) { label = "TOP SCREEN HUD"; v = hudHidden ? "OFF" : "ON"; }
             else if (i == 9) { label = "X ITEM RING"; v = xRing ? "ON" : "OFF"; }
@@ -1966,6 +2115,10 @@ public class MinimapView extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
+        return overlay ? overlayTouch(ev) : panelTouch(ev);
+    }
+
+    private boolean panelTouch(MotionEvent ev) {
         if (uiMode != MODE_GAME) return true;   // no touch UI on title/cutscene screens
         float x = ev.getX(), y = ev.getY();
         int action = ev.getActionMasked();
@@ -2020,10 +2173,7 @@ public class MinimapView extends View {
         if (tabMapR.contains(x, y)) { tab = TAB_MAP; leaveSubPanel(); return true; }
         if (tabGearR.contains(x, y)) { tab = (tab == TAB_GEAR) ? TAB_MAP : TAB_GEAR; leaveSubPanel(); return true; }
         if (view3dR.contains(x, y)) {
-            boolean on = !GameState.isRoom3d();
-            GameState.setRoom3d(on);
-            updateIni("[Graphics]", "Room3D", on ? "1" : "0");
-            invalidate();
+            toggleRoom3d();
             return true;
         }
         if (tabSettingsR.contains(x, y)) {
@@ -2149,6 +2299,13 @@ public class MinimapView extends View {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        postInvalidateOnAnimation();
+        if (overlay) postDelayed(overlayTick, OVERLAY_TICK_MS);
+        else postInvalidateOnAnimation();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        removeCallbacks(overlayTick);
+        super.onDetachedFromWindow();
     }
 }

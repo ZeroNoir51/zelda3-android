@@ -298,7 +298,51 @@ static void EmitTree(int x, int y) {
   Quad(p, t, up);
 }
 
+// The big rocks that take gloves to lift: 4x4 tiles. Tells which of them this
+// one is, or -1.
+static int BoulderTile(int x, int y) {
+  static const uint8 kRow[4] = { 0, 0x10, 0x10, 0 }, kCol[4] = { 0, 1, 1, 0 };
+  int t = g_wmap[y][x] & 0x1ff, first = t >= 0x1a8 ? 0x1a8 : 0x186;
+  if (g_wkind[y][x] != kWorldRock) return -1;
+  for (int i = 0; i < 16; i++) {
+    int x0 = x - (i & 3), y0 = y - (i >> 2), n = 0;
+    if (t != first + kRow[i >> 2] + kCol[i & 3] || x0 < 0 || y0 < 0 || x0 + 4 > kWCols || y0 + 4 > kWRows) continue;
+    // the mirrored half tells a rock from the next one beside it
+    while (n < 16 && (g_wmap[y0 + (n >> 2)][x0 + (n & 3)] & 0x1ff) == first + kRow[n >> 2] + kCol[n & 3] &&
+           !(g_wmap[y0 + (n >> 2)][x0 + (n & 3)] & 0x4000) == !(n & 2)) n++;
+    if (n == 16) return i;
+  }
+  return -1;
+}
+
+// A round stone that shows this drawing when seen at the angle of the game: the
+// spot at (x, y) from its middle, both from -1 to 1, is on the near side of it.
+static void BoulderSpot(float x, float y, float *h) {
+  *h = 8 - 8 * y + 16 * sqrtf(fmaxf(1 - x * x - y * y, 0));
+}
+
+static void EmitBoulder(int x, int y, int tile) {
+  enum { kParts = 4 };
+  int x0 = x - (tile & 3), y0 = y - (tile >> 2);
+  float base = WorldHeight((g_wx + x0) * 8 + 16, (g_wy + y0) * 8 + 28);
+  for (int i = 0; i < kParts * kParts; i++) {
+    float p[4][3], t[4][2];
+    for (int k = 0; k < 4; k++) {
+      float cx = (i % kParts + (k == 1 || k == 2)) * 8.0f / kParts, cy = (i / kParts + (k >= 2)) * 8.0f / kParts, h;
+      BoulderSpot(((tile & 3) * 8 + cx) / 16 - 1, ((tile >> 2) * 8 + cy) / 16 - 1, &h);
+      p[k][0] = (g_wx + x) * 8 + cx, p[k][1] = (base + h) * kHeightScale, p[k][2] = ((g_wy + y) * 8 + cy + base + h) * kDepthScale;
+      t[k][0] = x * 8 + fminf(fmaxf(cx, 0.04f), 7.96f), t[k][1] = y * 8 + fminf(fmaxf(cy, 0.04f), 7.96f);
+    }
+    Quad(p, t, (float[4]){ 1, 1, 1, 1 });
+  }
+}
+
 static void EmitThing(int x, int y) {
+  int boulder = BoulderTile(x, y);
+  if (boulder >= 0) {
+    EmitBoulder(x, y, boulder);
+    return;
+  }
   int kind = g_wkind[y][x], foot = g_wfoot[y][x];
   if (kind == kWorldTree) {
     EmitTree(x, y);
@@ -464,18 +508,44 @@ static void UpdateWeather(bool restart) {
   g_sun_back = g_flash > 0 ? 0 : restart ? 1 : fminf(g_sun_back + 0.025f, 1);
 }
 
+static bool IsWater(float x, float y) {
+  int tx = ((int)floorf(x) >> 3) - g_wx, ty = ((int)floorf(y) >> 3) - g_wy;
+  if (tx < 0 || ty < 0 || tx >= kWCols || ty >= kWRows || g_wmap[ty][tx] == 0xffff || g_wkind[ty][tx]) return false;
+  int t = g_wmap[ty][tx] & 0x1ff, a = GetMap8toTileAttr()[t];
+  const WorldArea *area = World_AreaAt((int)x, (int)y);
+  return a == 8 || a == 9 || (t == 0x10f && area && area->area == 0x1b);  // the moat of the castle is only for looking at
+}
+
+// Where in the world the |n|th drop |i| lands, somewhere in sight of the camera.
+static void DropSpot(uint32 i, uint32 n, float *x, float *y, float *z, float *power) {
+  enum { kAcross = 620, kDeep = 520 };
+  uint32 r = Scramble(n * 7919 + i * 104729 + 17);
+  float x0 = g_cam_x - kAcross / 2, z0 = g_cam_z - 330;
+  // the same place whatever the camera does
+  *x = (r & 0xfff) * (kAcross / 4096.0f), *z = (r >> 12 & 0xfff) * (kDeep / 4096.0f);
+  *x += ceilf((x0 - *x) / kAcross) * kAcross, *z += ceilf((z0 - *z) / kDeep) * kDeep;
+  *y = *z / kDepthScale;
+  for (int k = 0; k < 2; k++) *y = *z / kDepthScale - WorldHeight(*x, *y);
+  *power = 0.6f + (r >> 24) / 640.0f;
+}
+
 static void BuildRain(void) {
-  enum { kDrops = 950, kFall = 25, kLife = 34 };  // frames in the air, and until the next one
+  enum { kDrops = 950, kFall = 25, kLife = 34, kWaves = 32 };  // frames in the air, until the next one, and on water
   static const float kTop = 230, kWind = 0.16f;
   int drops = kDrops * g_rain;
   for (int i = 0; i < drops; i++) {
-    uint32 t = g_ticks + Scramble(i) % kLife, r = Scramble(t / kLife * 7919 + i * 104729 + 17);
-    float age = t % kLife;
-    // a spot on the ground somewhere in sight
-    float x = g_cam_x + ((r & 0xfff) / 4095.0f - 0.5f) * 620, z = g_cam_z - 330 + (r >> 12 & 0xfff) / 4095.0f * 520;
-    float y = z / kDepthScale;
-    for (int k = 0; k < 2; k++) y = z / kDepthScale - WorldHeight(x, y);
-    float ground = WorldHeight(x, y) * kHeightScale, power = 0.6f + (r >> 24) / 640.0f;
+    uint32 t = g_ticks + Scramble(i) % kLife, n = t / kLife;
+    float age = t % kLife, x, y, z, power;
+    // on water waves go out from where it fell, for longer than until the next one
+    bool last = age < kFall + kWaves - kLife;
+    DropSpot(i, last ? n - 1 : n, &x, &y, &z, &power);
+    if ((last || age >= kFall) && IsWater(x, y)) {
+      float p = (age + (last ? kLife : 0) - kFall + 1) / (kWaves + 1), w = 2 + 11 * sqrtf(p);
+      FlatQuad(x - w, x + w, z - w, z + w, WorldHeight(x, y) * kHeightScale + 0.8f, -1, 1, -1, 1, -60 - 0.9f * power * (1 - p) * (1 - p));
+      if (!last) continue;
+    }
+    if (last) DropSpot(i, n, &x, &y, &z, &power);
+    float ground = WorldHeight(x, y) * kHeightScale;
     if (age < kFall) {
       float h = kTop * (1 - (age + 1) / kFall), len = fminf(17, kTop - h), top = ground + h + len;
       float a = x - h * kWind, b = x - (h + len) * kWind;
@@ -581,4 +651,19 @@ static void CaptureWorld(int width, int height, uint32 render_flags, bool was_wo
   g_ticks++;
   CaptureOverlay(width, height, render_flags);
   g_active = true;
+}
+
+// Whether a spot is within a wall, or in what is as good as one.
+static bool IsWallAt(float x, float h, float z) {
+  if (!g_world) {
+    int tx = (int)floorf(x / 8), tz = (int)floorf(z / 8);
+    if (CellAt(tx, tz) == kCellVoid) return false;
+    return CellAt(tx, tz) == kCellWall || h < GroundAt(x, z);
+  }
+  float y = z / kDepthScale;
+  for (int k = 0; k < 2; k++) y = z / kDepthScale - WorldHeight(x, y);
+  int tx = ((int)floorf(x) >> 3) - g_wx, ty = ((int)floorf(y) >> 3) - g_wy;
+  if (tx < 0 || ty < 0 || tx >= kWCols || ty >= kWRows) return false;
+  int kind = g_wkind[ty][tx];
+  return kind == kWorldHouse || kind == kWorldTree || kind == kWorldBlock || h < WorldHeight(x, y) * kHeightScale;
 }

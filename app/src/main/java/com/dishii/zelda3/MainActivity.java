@@ -80,6 +80,7 @@ public class MainActivity extends SDLActivity {
             displayManager = (DisplayManager) getSystemService(DISPLAY_SERVICE);
             displayManager.registerDisplayListener(displayListener, null);
             showSecondScreenIfPresent();
+            addMenuOverlay();
 
             IntentFilter dumpFilter = new IntentFilter(getPackageName() + ".DUMP");
             if (Build.VERSION.SDK_INT >= 33) {
@@ -141,6 +142,20 @@ public class MainActivity extends SDLActivity {
     @Override
     public void setOrientationBis(int w, int h, boolean resizable, String hint) {
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+    }
+
+    // With one screen the 2D/3D switch and the settings are reached from the
+    // game's item menu, through a view that lies over the picture.
+    private void addMenuOverlay() {
+        if (mLayout == null) return;   // SDL couldn't start
+        mLayout.addView(new MinimapView(this, true) {
+            @Override
+            protected boolean hasCompanionScreen() {
+                return secondScreen != null || CompanionActivity.instance != null;
+            }
+        }, new android.view.ViewGroup.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
     // Show the companion Presentation on the first display the game itself is
