@@ -157,11 +157,18 @@ static void DrawPpuFrameWithPerf() {
   int render_scale = PpuGetCurrentRenderScale(g_zenv.ppu, g_ppu_render_flags);
   uint8 *pixel_buffer = 0;
   int pitch = 0;
+  bool title = Room3D_HasTitleScene(g_snes_width, g_snes_height);
+  // finer, if the renderer has the room for it
+  if (title && (g_config.output_method == kOutputMethod_OpenGL || g_config.output_method == kOutputMethod_OpenGL_ES ||
+                (g_ppu_render_flags & kPpuRenderFlags_4x4Mode7)))
+    render_scale = 2;
 
   g_renderer_funcs.BeginDraw(g_snes_width * render_scale,
                              g_snes_height * render_scale,
                              &pixel_buffer, &pitch);
-  if (g_display_perf || g_config.display_perf_title) {
+  if (title) {
+    Room3D_DrawTitle(pixel_buffer, pitch, g_snes_width, g_snes_height, render_scale, g_ppu_render_flags);
+  } else if (g_display_perf || g_config.display_perf_title) {
     static float history[64], average;
     static int history_pos;
     uint64 before = SDL_GetPerformanceCounter();

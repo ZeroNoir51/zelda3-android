@@ -22,6 +22,9 @@ The list from the first test versions has been worked through. The fixes were ch
 18. Thin cuts in houses, hedges and cliffs, and the broken sanctuary and desert statues.
 19. Steps in the river banks at the border between two areas.
 20. Mended ground that went back to how it was as soon as the water moved.
+21. Eastern Palace: the walkway in the north of the room with the rolling balls lay on the floor instead of crossing above it.
+22. The dungeon map was drawn over the 3D room, and the scene went flat after beating a boss.
+23. A slab floating outside of a closed south door.
 
 ## Not faults
 
@@ -29,6 +32,9 @@ The list from the first test versions has been worked through. The fixes were ch
 
 ## Still open
 
-- Most dungeons are still 2D: only the castle, its sewers, the Eastern Palace and the Desert Palace are in 3D.
+- Most dungeons are still 2D: only the castle with its sewers and its tower, the Eastern Palace, the Desert Palace and the Tower of Hera are in 3D.
+- The trip to the Dark World after beating Agahnim is still 2D.
+- The CRT filter does nothing in the 3D view.
+- If Link falls right inside a doorway, the game over may show only part of him.
 - One river gets narrow all at once at the border between two areas, east of the village.
-- The speed of the clouds, the sun rays and the mist has not been measured on a device.
+- The speed of the clouds, the sun rays, the mist and the wider title picture has not been measured on a device.

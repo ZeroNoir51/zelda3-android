@@ -48,7 +48,8 @@ static float WorldHeight(float x, float y) {
 
 static bool ShouldDrawWorld(void) {
   const Ppu *ppu = g_zenv.ppu;
-  if (!Room3D_IsOn() || player_is_indoors || ppu->forcedBlank || ppu->mode != 1)
+  if (!Room3D_IsOn() || player_is_indoors || ppu->forcedBlank || ppu->mode != 1 ||
+      (IsDying() && !g_effects))
     return false;
   g_heights = World_Heights();
   return g_heights != NULL;
@@ -933,13 +934,14 @@ static void CaptureWorld(int width, int height, uint32 render_flags, bool was_wo
   float x = link_x_coord + g_glide_x + 8, y = link_y_coord + g_glide_y + 20 - LinkAir();  // where he is seen
   float here = WorldHeight(x, y);
   bool restart = !was_world || fabsf(x - g_cam_x) > 400 || fabsf((y + here) * kDepthScale - g_cam_z) > 500;
-  float k = restart ? 1 : 0.12f;
+  float k = restart ? 1 : g_end > 0 ? 0.045f : 0.12f;
   float tx = fminf(fmaxf(x, 200), kWorldTiles * 8 - 200), tz = (fminf(fmaxf(y - 6, 100), kWorldTiles * 8 - 110) + here) * kDepthScale;
+  if (HasFallen() && submodule_index < 13) tx = x, tz = (y + here) * kDepthScale - kEndAhead;  // he lies below the letters
   g_cam_x += (tx - g_cam_x) * k;
   g_cam_z += (tz - g_cam_z) * k;
   g_cam_y += (here * kHeightScale - g_cam_y) * k;
   ref = restart ? here : ref + (here - ref) * k;
-  g_focus_z = g_cam_z;
+  g_focus_z = g_cam_z + kEndAhead * g_end;
 
   int wx = ((int)g_cam_x / 8 - kWCols / 2) & ~3, wy = ((int)(g_cam_z / kDepthScale - ref) / 8 - kWAbove) & ~3;
   uint32 sum = wx * 1009 + wy * 9176 + (uint32)(uintptr_t)g_heights;
@@ -1003,7 +1005,18 @@ static void CaptureWorld(int width, int height, uint32 render_flags, bool was_wo
   }
   static uint8 last_lut[3][32];
   static uint16 last_colors[128], last_frame;
-  if (changed || memcmp(lut, last_lut, sizeof(lut)) || memcmp(last_colors, ppu->cgram, sizeof(last_colors)) ||
+  if (HasFallen()) {
+    // the game has painted everything red: keep to the colors from before
+    if (changed) {
+      uint16 now[128];
+      memcpy(now, ppu->cgram, sizeof(now));
+      memcpy(ppu->cgram, last_colors, sizeof(now));
+      World_NewColors();
+      PaintWorld(last_lut);
+      memcpy(ppu->cgram, now, sizeof(now));
+      World_NewColors();
+    }
+  } else if (changed || memcmp(lut, last_lut, sizeof(lut)) || memcmp(last_colors, ppu->cgram, sizeof(last_colors)) ||
       last_frame != animated_tile_data_src || submodule_index) {
     memcpy(last_lut, lut, sizeof(lut));
     memcpy(last_colors, ppu->cgram, sizeof(last_colors));
@@ -1023,7 +1036,9 @@ static void CaptureWorld(int width, int height, uint32 render_flags, bool was_wo
   g_nvtx = g_room_end;
   UpdateWeather(!was_world);
   UpdateCharge(!was_world);
+  KeepFallen(true);
   BuildSprites(pal, -1);
+  KeepFallen(false);
   BuildCharge();
   BuildRain();
   g_ticks++;

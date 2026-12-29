@@ -350,6 +350,11 @@ static const uint16 *LivePalette(const WorldArea *a) {
   return p;
 }
 
+void World_NewColors(void) {
+  memset(g_live_frame, 0xff, sizeof(g_live_frame));
+  g_diff_frame = 0xffffffff;
+}
+
 static inline int Mix(int a, int b, int t) {  // t of 256
   int out = 0;
   for (int s = 0; s < 15; s += 5)
@@ -968,7 +973,8 @@ bool World_BeginFrame(Ppu *ppu) {
   if (player_is_indoors) ForgetFigures();
   int mod = main_module_index == 14 ? saved_module_for_menu : main_module_index;
   int sub = main_module_index == 9 ? submodule_index : 0;
-  if (!(mod == 9 || mod == 15 || mod == 16) || player_is_indoors || overworld_screen_index >= 0x80 ||
+  bool fallen = mod == 18 && Room3D_IsLit();  // stays there while Link has fallen
+  if (!(mod == 9 || mod == 15 || mod == 16 || fallen) || player_is_indoors || overworld_screen_index >= 0x80 ||
       ppu->mode != 1 || (main_module_index == 14 && submodule_index == 7 && overworld_map_state >= 4) ||
       (sub > 22 && sub != 42 && sub != 43 && sub != 45 && sub != 47))
     return false;
@@ -998,7 +1004,7 @@ bool World_BeginFrame(Ppu *ppu) {
       LoadArea(head);
     }
   }
-  World_FollowFigures();
+  if (!fallen) World_FollowFigures();
   g_ppu_world_line = &DrawLine;
   g_wide = true;
   return true;

@@ -40,6 +40,7 @@ static const float kSlab = 14.0f;       // height of the cut below the floor
 static float kPitch = 0.86f;            // camera angle below the horizon, radians
 static const float kFov = 0.50f;        // vertical, radians
 static const float kCamDist = 415.0f;
+static const float kEndAhead = 97;       // how far beyond Link it looks after his fall
 static const float kDepthScale = 1.15f, kHeightScale = 1.35f;  // of the overworld
 
 enum {
@@ -97,6 +98,10 @@ static int g_spin = -1;                         // frames since the spin began
 static float g_link_at[3];                      // middle of Link
 static float g_veil;                            // how far the rest is hidden while it is ready
 static float g_rain, g_fog, g_flash;            // weather outdoors
+static float g_end, g_end_red;                  // Link has fallen: how dark it is, and how red
+static struct { int x, y, size, cell; } g_end_text[32];  // letters of the game over, on the screen of the game
+static int g_num_end_text;
+static bool g_effects;  // shadow maps and offscreen targets are usable
 static float g_bolt[3] = { 0.80f, -0.52f, -0.22f };  // where the last lightning shines to
 static float g_sun_back = 1;                    // the usual light returns slowly after one
 
@@ -113,6 +118,7 @@ static uint8 g_box_top[kTiles][kTiles], g_box_len[kTiles][kTiles];  // its first
 
 bool Room3D_IsActive(void) { return g_active; }
 bool Room3D_IsOn(void) { return g_config.room3d && g_gl_ready; }
+bool Room3D_IsLit(void) { return Room3D_IsOn() && g_effects; }
 bool Room3D_IsAvailable(void) { return g_gl_ready; }
 
 // Prison bars are a layer in front of everything.
@@ -120,18 +126,77 @@ static bool HasBars(void) {
   return (g_zenv.ppu->screenEnabled[0] & 1) && dung_hdr_bg2_properties == 3;
 }
 
+// Link celebrates that a boss is beaten, still in the same room, although the game already
+// has the number of the one that the way out belongs to.
+static bool IsVictory(void) { return main_module_index == 19 || main_module_index == 22; }
+
+// Link has lost his last heart. The game paints the room red, then black, to leave
+// him alone on the screen with the letters; here it stays and the light goes instead.
+static bool IsDying(void) { return main_module_index == 18; }
+static bool HasFallen(void) { return IsDying() && submodule_index >= 3; }
+
+static void UpdateEnd(bool restart) {
+  float want = HasFallen() && submodule_index < 13, red = IsDying() && (submodule_index == 4 || (submodule_index == 5 && some_menu_ctr));
+  g_end += fminf(fmaxf(want - g_end, -0.03f), 0.025f);
+  g_end_red += fminf(fmaxf(red - g_end_red, -0.025f), 0.08f);
+  if (restart) g_end = g_end_red = 0;
+}
+
+// Pieces that are not in the room: the letters, and the fairy that points at the choices.
+static bool IsEndText(int i, int tile, int y, int size) {
+  if (!HasFallen() || submodule_index < 7 || submodule_index > 9) return false;
+  if (submodule_index == 9 && i == 0x14) return true;
+  return size == 8 && (tile & 0xef) >= 0x40 && (tile & 0xef) <= 0x46 && (y == 0x57 || y == 0x5f);
+}
+
+// The game stops drawing him when it offers the choices. Leave him where he lies:
+// puts his last pieces back while the figures are built, and takes them out again.
+static void KeepFallen(bool begin) {
+  static uint16 last[128][2], saved[0x110];
+  static uint8 high[128];
+  static bool his[128], put;
+  uint16 *oam = g_zenv.ppu->oam;
+  if (!begin) {
+    if (put) memcpy(oam, saved, sizeof(saved));
+    put = false;
+    return;
+  }
+  if (!HasFallen() || submodule_index > 9) return;
+  if (submodule_index < 9) {
+    for (int i = 0; i < 128; i++) {
+      his[i] = g_oam_owners.who[i] == kOwner_Link;
+      last[i][0] = oam[i * 2], last[i][1] = oam[i * 2 + 1];
+      high[i] = oam[0x100 + (i >> 3)] >> ((i & 7) * 2) & 3;
+    }
+    return;
+  }
+  memcpy(saved, oam, sizeof(saved));
+  put = true;
+  for (int i = 0; i < 128; i++) {
+    if (!his[i] || (oam[i * 2] >> 8) != 0xf0) continue;
+    int s = (i & 7) * 2;
+    oam[i * 2] = last[i][0], oam[i * 2 + 1] = last[i][1];
+    oam[0x100 + (i >> 3)] = (oam[0x100 + (i >> 3)] & ~(3 << s)) | high[i] << s;
+    g_oam_owners.who[i] = kOwner_Link;
+  }
+}
+
 static bool ShouldDraw(void) {
   const Ppu *ppu = g_zenv.ppu;
   int mod = main_module_index == 14 ? saved_module_for_menu : main_module_index;
-  // the last fights rebuild their room while they last
-  if (dungeon_room_index == 0 || dungeon_room_index == 0x30)
+  // the map of the dungeon takes the place of the room, once that has faded out and until it returns
+  if (main_module_index == 14 && submodule_index == 3 && overworld_map_state != 0 && overworld_map_state != 8)
     return false;
-  // of the dungeons only the castle, its sewers, the Eastern and the Desert Palace for now; the rest is flat,
+  // the last fight rebuilds its room while it lasts
+  if (dungeon_room_index == 0)
+    return false;
+  // of the dungeons only the castle with its sewers and its tower, the Eastern and the Desert Palace
+  // and the Tower of Hera for now; the rest is flat,
   // and so does anything with a layer on top. Module 15 is the way out
   // and 17 the way in by falling.
   uint8 palace = cur_palace_index_x2;
-  return Room3D_IsOn() && (mod == 7 || mod == 15 || mod == 17) && player_is_indoors &&
-         (palace == 0xff || palace <= 6) && !ppu->forcedBlank && ppu->mode == 1 &&
+  return Room3D_IsOn() && (mod == 7 || mod == 15 || mod == 17 || IsVictory() || (IsDying() && g_effects)) && player_is_indoors &&
+         (palace == 0xff || palace <= 8 || palace == 20) && !ppu->forcedBlank && ppu->mode == 1 &&
          (!(ppu->screenEnabled[0] & 1) || HasBars());
 }
 
@@ -481,9 +546,32 @@ static void CloseDoors(void) {
   }
 }
 
+// The top of the castle, where Agahnim fights: outside of its walls there is the sky,
+// also between their pillars.
+static bool g_open_sky;
+
+static bool IsOpenSky(void) { return dungeon_room_index == 0x20; }
+
+static void FindSky(const uint16 fill[4]) {
+  for (bool more = true; more;) {
+    more = false;
+    for (int z = 0; z < g_th; z++) {
+      for (int x = 0; x < g_tw; x++) {
+        int t = TileAt(x, z);
+        if (g_cell[z][x] == kCellVoid || (t != fill[0] && t != fill[1] && t != fill[2] && t != fill[3]))
+          continue;
+        if (!x || !z || x == g_tw - 1 || z == g_th - 1 || CellAt(x - 1, z) == kCellVoid || CellAt(x + 1, z) == kCellVoid ||
+            CellAt(x, z - 1) == kCellVoid || CellAt(x, z + 1) == kCellVoid)
+          g_cell[z][x] = kCellVoid, more = true;
+      }
+    }
+  }
+}
+
 // Sorts the tiles into void, wall and floor. Every indoor wall is drawn three
 // tiles thick, and beyond it there is only the filler that is also in the corner.
 static bool SortCells(void) {
+  g_open_sky = IsOpenSky();
   // a room that hangs over a pit has the filler further down, if anywhere
   g_over_pit = g_attr[0][0] == 0x20;
   int fz = g_over_pit ? g_th - 2 : 0;
@@ -495,6 +583,7 @@ static bool SortCells(void) {
       g_cell[z][x] = v ? kCellVoid : kCellFloor;
     }
   }
+  if (g_open_sky) FindSky(fill);
   // the tip of an outward corner is left blank in the drawings: borrow the tile
   // that comes next along the wall
   memset(g_alias, 0, sizeof(g_alias));
@@ -515,7 +604,7 @@ static bool SortCells(void) {
         continue;
       bool near = IsNearVoid(x, z);
       uint8 a = g_attr[z][x];
-      if (near && !IsFloorAttr(a)) {
+      if (near && (!IsFloorAttr(a) || g_open_sky)) {
         g_cell[z][x] = kCellWall;
         walls++;
       } else {
@@ -546,7 +635,7 @@ static uint8 g_bridge[kTiles][kTiles];  // upper floor that only passes over a b
 static bool IsRailing(int tx, int tz) {
   if (tx < 0 || tz < 0 || tx >= g_tw || tz >= g_th) return false;
   const RoomObj *o = OwnerOf(tx, tz);
-  return o && (o->kind == 0x22 || o->kind == 0x69 || o->kind == 0x8a) && g_attr[tz][tx] == 2;
+  return o && (o->kind == 0x22 || o->kind == 0x5f || o->kind == 0x69 || o->kind == 0x8a) && g_attr[tz][tx] == 2;
 }
 
 // Floors separated by a ledge are at different heights. The foot of the ledge
@@ -807,10 +896,10 @@ static void FindPlainWall(void) {
       for (int x = 1; x + 2 < g_tw; x++) {
         bool ok = k < 2 ? CellAt(x, z + 3) == kCellFloor : IsOpen(x, z + 3);
         for (int i = x; i < x + g_plain_w && ok; i++) {
-          ok = CellAt(i, z - 1) == kCellVoid;
+          ok = CellAt(i, z - 1) == kCellVoid && (!g_open_sky || RoomPixel(i * 8 + 4, z * 8 + 12) == RoomPixel(0, 0));  // open between the pillars
           for (int j = z; j < z + 3 && ok; j++) {
             const RoomObj *o = OwnerOf(i, j);
-            ok = CellAt(i, j) == kCellWall && o && o->kind == 1;
+            ok = CellAt(i, j) == kCellWall && o && (g_open_sky ? TileAt(x, j) == TileAt(x + 1, j) : o->kind == 1);
           }
         }
         if (ok) {
@@ -1005,6 +1094,7 @@ static const ObjShape kShapes[] = {
   { 0x04f, 0, 0,  0, 46, 0, kObjWall },  // shelf
   { 0x05d, 0, 0, 10, 14 },               // fallen column
   { 0x05e, 2, 2,  6, 11 },               // block
+  { 0x05f, 0, 0,  6,  9 },               // fence
   { 0x069, 0, 0,  6,  9 },               // fence
   { 0x087, 2, 4, 16, 20, 14, kObjLight },
   { 0x088, 0, 0,  8, 10 },               // fallen column
@@ -1167,6 +1257,52 @@ static void FollowTorches(bool at_once) {
   }
 }
 
+// Blocks of two colors that sink into the floor and come out of it by turns.
+// The second half of their drawings is for the ones that are orange.
+enum { kPegHeight = 9 };
+static float g_peg[2];
+
+static bool IsPeg(int tx, int tz) {
+  return tx >= 0 && tz >= 0 && tx < g_tw && tz < g_th && (g_attr[tz][tx] & 0xfe) == 0x66;
+}
+
+static bool FollowPegs(bool at_once) {
+  float to[2] = { g_peg[0], g_peg[1] };
+  bool changed = false;
+  // the game says so only when they have arrived
+  bool turned = main_module_index == 7 && submodule_index == 22 && subsubmodule_index >= 4;
+  for (int z = 0; z < g_th; z++)
+    for (int x = 0; x < g_tw; x++)
+      if (IsPeg(x, z)) to[g_map[z][x] >> 2 & 1] = ((g_attr[z][x] & 1) != turned);
+  for (int i = 0; i < 2; i++) {
+    float was = g_peg[i];
+    g_peg[i] = at_once ? to[i] : was < to[i] ? fminf(was + 0.12f, to[i]) : fmaxf(was - 0.12f, to[i]);
+    changed |= g_peg[i] != was;
+  }
+  return changed;
+}
+
+static float PegAt(float x, float z) {
+  int tx = (int)x >> 3, tz = (int)z >> 3;
+  return IsPeg(tx, tz) ? g_peg[g_map[tz][tx] >> 2 & 1] * kPegHeight : 0;
+}
+
+// The drawing of one that is out shows its top above its front, within the rim of the hole.
+static void EmitPegs(void) {
+  for (int z = 0; z + 1 < g_th; z++) {
+    for (int x = 0; x + 1 < g_tw; x++) {
+      if (!IsPeg(x, z) || (g_map[z][x] & 3) != 0 || !IsPeg(x + 1, z + 1)) continue;
+      float base = GroundAt(x * 8 + 8, z * 8 + 8), h = base + PegAt(x * 8, z * 8);
+      if (h < base + 0.1f) continue;
+      float x0 = x * 8 + 3, x1 = x0 + 10, z0 = z * 8 + 3, z1 = z0 + 10, v = z * 8, side = 0.6f;
+      FlatQuad(x0, x1, z0, z1, h, x0, x1, v, v + 9, 1.08f);
+      FrontQuad(x0, x1, z1, base, h, x0, x1, v + 8.5f, v + 13, 0.95f, 0.72f);
+      SideQuad(x0, z0, z1, base, h, x0 + 1.5f, v + 9, v + 12, side);
+      SideQuad(x1, z0, z1, base, h, x1 - 1.5f, v + 9, v + 12, side);
+    }
+  }
+}
+
 // How many lights burn: with many each one gives less.
 static float SpotsLit(void) {
   float n = 0;
@@ -1181,6 +1317,11 @@ static int FurnitureAt(int tx, int tz) {
   const ObjShape *s = ShapeOf(g_objs[i - 1].kind);
   if (s && !(s->flags & kObjOnTop)) return i;
   const RoomObj *o = &g_objs[i - 1];
+  // a tile that speaks, at the foot of a statue
+  for (int j = i - 1; o->kind == 0x213 && j > 0; j--) {
+    const RoomObj *t = &g_objs[j - 1];
+    if (t->kind == 0x26b && t->x0 <= o->x0 && t->x1 >= o->x1 && t->z0 <= o->z0 && t->z1 >= o->z1) return j;
+  }
   for (int j = i - 1; j > 0; j--) {
     const RoomObj *t = &g_objs[j - 1];
     const ObjShape *b = ShapeOf(t->kind);
@@ -1418,6 +1559,13 @@ static void BuildRoom(void) {
       const RoomObj *o = OwnerOf(x, z);
       if (!(g_used[z][x] & 2) || (g_attr[z][x] & 0xf0) != 0x80 || !(g_lower[z][x] || (o && (o->kind & 0xf00) == kRoomObjDoor)))
         continue;
+      // shut: the leaf is further in and only the outermost part still counts as a way through
+      int j = z;
+      while (CellAt(x, j) == kCellWall && (g_attr[j][x] & 0xf0) != 0xf0) j--;
+      // or a face carved into the wall is in between
+      const RoomObj *above = z ? OwnerOf(x, z - 1) : NULL;
+      if (CellAt(x, j) == kCellWall || (above && above->kind == 0x3b))
+        continue;
       for (int i = x - 1; i <= x + 1; i++) {
         if (g_cell[z][i] == kCellWall) g_used[z][i] |= 4;
       }
@@ -1435,6 +1583,7 @@ static void BuildRoom(void) {
         if (IsSolidAttr(g_attr[z][x]) || (s && s->depth && z + 1 < g_th && IsSolidAttr(g_attr[z + 1][x]) && OwnerOf(x, z + 1) == o))
           EmitFurniture(x, z);
       }
+  EmitPegs();
   g_furniture_end = g_nvtx;
   EmitBars();
 
@@ -1740,6 +1889,14 @@ static bool FindDoorway(int x, int y, float *edge, float *floor) {
   return true;
 }
 
+// The floor below someone, also within a wall: a way through a side wall is as high as
+// the floor that it leads to.
+static float FloorBelow(float x, float z) {
+  float c[2];
+  if (CellAt((int)x >> 3, (int)z >> 3) == kCellWall && NearestFloor(x, z, c) && c[1] == z) x = c[0];
+  return GroundAt(x, z);
+}
+
 // The railings around the sunken floors are drawn from above, and nobody is ever
 // over them.
 // Takes from a piece of a figure what a railing next to him or before him hides.
@@ -1795,6 +1952,33 @@ static void BringNearer(Vtx *v, float way) {
   v->x += dx * k, v->y += dy * k, v->z += dz * k;
 }
 
+// Worms that crawl on the floor: every segment stands on its own spot, or a long one
+// that goes north would rise into the air.
+static bool IsWorm(int who) {
+  int k = who - kOwner_Sprite;
+  return !g_world && k >= 0 && k < 16 && (sprite_type[k] == 0x09 || sprite_type[k] == 0x18);
+}
+
+// Their pieces come in order: two eyes, the head, and the rest of them, each either one
+// piece or four that form a square.
+static void JoinSegments(const Piece *pc, int *parent) {
+  for (int who = kOwner_Sprite; who < kOwner_Sprite + 16; who++) {
+    int at[128], n = 0;
+    if (!IsWorm(who)) continue;
+    for (int i = 0; i < 128; i++)
+      if (pc[i].size && pc[i].who == who && FindGroup(parent, i) == i) at[n++] = i;
+    for (int i = n > 2 ? 2 : 0, eyes = i; i < n;) {
+      const Piece *p = &pc[at[i]];
+      int len = 1;
+      while (len < 4 && i + len < n && pc[at[i + len]].x == p->x + (len & 1) * 16 && pc[at[i + len]].y == p->y + (len >> 1) * 16) len++;
+      if (len < 4) len = 1;
+      for (int k = 1; k < len; k++) parent[at[i + k]] = at[i];
+      for (; eyes > 0; eyes--) parent[at[eyes - 1]] = at[i];
+      i += len;
+    }
+  }
+}
+
 static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
   static const uint8 kSizes[8][2] = { {8,16},{8,32},{8,64},{16,32},{16,64},{32,64},{16,32},{16,32} };
   Ppu *ppu = g_zenv.ppu;
@@ -1810,6 +1994,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
   bool known = false;  // not right after loading a game
   for (int i = 0; i < 128; i++) known |= own->who[i] == kOwner_Link;
 
+  g_num_end_text = 0;
   memset(g_atlas_px, 0, sizeof(g_atlas_px));
   for (int i = 0; i < 128; i++) {
     uint16 a = ppu->oam[i * 2], b = ppu->oam[i * 2 + 1];
@@ -1849,6 +2034,13 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
         any = cell[(y * kAtlasW + x) * 4 + 3] != 0;
     if (!any)
       continue;
+    if (IsEndText(i, b & 0x1ff, a >> 8, size)) {
+      if (g_num_end_text < countof(g_end_text)) {
+        g_end_text[g_num_end_text].x = sx, g_end_text[g_num_end_text].y = sy;
+        g_end_text[g_num_end_text].size = size, g_end_text[g_num_end_text++].cell = i;
+      }
+      continue;
+    }
     // someone in the room next door
     if (!g_world && (sx + ox + size <= 0 || sx + ox >= g_tw * 8 || sy + oy + size <= -16 || sy + oy >= g_th * 8 + 16))
       continue;
@@ -1893,7 +2085,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     bool near = mx >= lx - 4 && mx <= lx + 20 && my >= ly - 4 && my <= ly + 34;
     if (known && pc[i].who >= kOwner_Follower && pc[i].who < kOwner_Ancilla)
       near = own->at[pc[i].who].state == 10;  // in his hands
-    if (near || links[i] || sword[i] || got[i] || (known && IsLinksEffect(pc[i].who))) {
+    if (near || HasFallen() || links[i] || sword[i] || got[i] || (known && IsLinksEffect(pc[i].who))) {
       if (link_group < 0) link_group = i;
       else parent[FindGroup(parent, i)] = FindGroup(parent, link_group);
     }
@@ -1904,8 +2096,10 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
         pc[i].x += g_glide_x, pc[i].y += g_glide_y;
     lx += g_glide_x, ly += g_glide_y, link_bottom += g_glide_y;
   }
+  if (!g_world) JoinSegments(pc, parent);
   for (int i = 0; i < 128; i++) {
     for (int j = i + 1; j < 128 && pc[i].size; j++) {
+      if (IsWorm(pc[i].who)) break;
       if (!pc[j].size || pc[i].flame || pc[j].flame || FindGroup(parent, i) == FindGroup(parent, j)) continue;
       // Link never merges with whoever stands next to him
       if (link_group >= 0 && (FindGroup(parent, i) == FindGroup(parent, link_group) ||
@@ -1949,7 +2143,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
   bool placed[kOwner_Count] = { false };
   for (int n = 0; n < 256; n++) {
     int i = n & 127, g = pc[i].group, who = pc[i].who;
-    if (!pc[i].size || pc[i].flame || who < kOwner_Sprite || who >= kOwner_Ancilla || placed[who]) continue;
+    if (!pc[i].size || pc[i].flame || who < kOwner_Sprite || who >= kOwner_Ancilla || placed[who] || IsWorm(who)) continue;
     if (n < 128 && !pc[i].shadow) continue;
     int x = (int16)(own->at[who].x - link_x_coord) + LinkX(), y = (int16)(own->at[who].y - link_y_coord) + LinkZ();
     int z = own->at[who].z >= 0xf0 ? own->at[who].z - 256 : own->at[who].z;
@@ -1971,10 +2165,12 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
   float shift[128] = { 0 };  // to the side
   float limit[128];  // nothing of them is seen above this
   bool flat[128];    // a drawing on the floor
+  bool round[128] = { false };  // looks bent if it leans to the side like the walls do
   for (int g = 0; g < 128; g++) {
     base[g] = 0, lying[g] = -1, line[g] = foot[g], limit[g] = 10000, flat[g] = false;
     if (foot[g] == -1000) continue;
     int type = pc[g].who >= kOwner_Sprite && pc[g].who < kOwner_Sprite + 16 ? sprite_type[pc[g].who - kOwner_Sprite] : -1;
+    round[g] = !g_world && (type == 0x1e || type == 0x93 || IsWorm(pc[g].who));  // crystal switch, bumper
     if (!g_world && type == 0x63) {  // the pit in the sand
       flat[g] = true, base[g] = GroundAt((left[g] + right[g]) * 0.5f, foot[g] - 4) + 0.3f;
       continue;
@@ -1997,7 +2193,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     }
     // Drawn entirely within a piece of furniture: a blanket, someone in bed.
     int tx = (left[g] + right[g]) / 16, tz0 = (top[g] + 5) >> 3, tz1 = (foot[g] - 5) >> 3;
-    base[g] = GroundAt((left[g] + right[g]) * 0.5f, foot[g] - 4);
+    base[g] = FloorBelow((left[g] + right[g]) * 0.5f, foot[g] - 4) + PegAt((left[g] + right[g]) * 0.5f, foot[g] - 4);
     if (IsBelow(link_group >= 0 && g == FindGroup(parent, link_group) ? kOwner_Link : pc[g].who, (int)cx, foot[g] - 4))
       base[g] = 0, limit[g] = kLedge - 1;  // what is above covers the rest
     if (tx >= 0 && tx < g_tw && tz0 >= 0 && tz1 >= tz0 && tz1 < g_th &&
@@ -2016,6 +2212,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
       OnWall(cx, edge, &h, &z);
       limit[g] = eye[1] + (h - eye[1]) * (line[g] - eye[2]) / (z - eye[2]);
       if (foot[g] - edge < 6) limit[g] = -10000;  // no last bit of the feet stuck to the edge
+      if (HasFallen()) limit[g] = 10000;  // but there he has to be seen
       if (foot[g] < floor - 3) continue;
     }
     // soft round shadow; v beyond the texture tells the shader to draw it
@@ -2090,6 +2287,17 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
       }
       shade += 0.8f * g_charge + 0.5f * g_charge_full;
       if (num_blade_vtx < countof(g_blade)) blade_vtx[num_blade_vtx][0] = g_nvtx, blade_vtx[num_blade_vtx++][1] = g_nvtx + 6;
+    }
+    if (round[g]) {
+      float eye[3];
+      CameraEye(eye);
+      float far = (eye[1] - base[g]) * sinf(kPitch) + (eye[2] - z) * cosf(kPitch);
+      float k1 = 1 - (h1 - base[g]) * sinf(kPitch) / far, k0 = 1 - (h0 - base[g]) * sinf(kPitch) / far, x1 = x0 + s;
+#define AT(x, k) (eye[0] + ((x) - eye[0]) * (k))
+      Quad((float[4][3]){ {AT(x0, k1), h1, z}, {AT(x1, k1), h1, z}, {AT(x1, k0), h0, z}, {AT(x0, k0), h0, z} },
+           (float[4][2]){ {u, v}, {u + s, v}, {u + s, v1}, {u, v1} }, (float[4]){ shade, shade, shade, shade });
+#undef AT
+      continue;
     }
     FrontQuad(x0, x0 + s * k, z, h0, h1, u, u + s, v, v1, shade, shade);
   }
@@ -2341,6 +2549,88 @@ static bool MergeLayers(void) {
   return changed;
 }
 
+// The landscape behind the title is as wide as the screen of the console, with black
+// around it. Where there is more room it grows until it fills the picture; what is
+// in front of it stays as it is.
+enum { kSceneY = 31, kSceneW = 256, kSceneH = 144, kTitleMaxW = 448, kTitleMaxH = 240 };
+
+bool Room3D_HasTitleScene(int width, int height) {
+  const Ppu *ppu = g_zenv.ppu;
+  return main_module_index == 0 && submodule_index == 7 && ppu->mode == 1 &&
+         ((ppu->screenEnabled[0] | ppu->screenEnabled[1]) & 2) && width > kSceneW && width <= kTitleMaxW && height <= kTitleMaxH;
+}
+
+void Room3D_DrawTitle(uint8 *pixels, int pitch, int width, int height, int scale, uint32 render_flags) {
+  static uint32 front[kTitleMaxW * kTitleMaxH], back[kTitleMaxW * kTitleMaxH], scene[kSceneW * kSceneH];
+  static uint32 big[kTitleMaxW * kTitleMaxH * 4];
+  static int big_w, big_h;
+  Ppu *ppu = g_zenv.ppu;
+  uint8 enabled0 = ppu->screenEnabled[0], enabled1 = ppu->screenEnabled[1], math = ppu->mathEnabled;
+  uint16 backdrop = ppu->cgram[0];
+  ppu->screenEnabled[0] = enabled0 & 2;
+  ZeldaDrawPpuFrame((uint8 *)back, width * 4, render_flags);
+  ppu->screenEnabled[0] = enabled0 & ~2;
+  ppu->screenEnabled[1] = 0;
+  ppu->mathEnabled = 0;
+  ppu->cgram[0] = 0x7c1f;
+  ZeldaDrawPpuFrame((uint8 *)front, width * 4, render_flags);
+  uint32 key = ppu->brightnessMult[31] << 16 | ppu->brightnessMult[0] << 8 | ppu->brightnessMult[31];
+  bool black = ppu->brightness == 0;
+  ppu->screenEnabled[0] = enabled0;
+  ppu->screenEnabled[1] = enabled1;
+  ppu->mathEnabled = math;
+  ppu->cgram[0] = backdrop;
+
+  int w = width * scale, h = height * scale;
+  bool changed = big_w != w || big_h != h;
+  big_w = w, big_h = h;
+  for (int y = 0; y < kSceneH; y++) {
+    const uint32 *s = back + (kSceneY + y) * width + (width - kSceneW) / 2;
+    changed |= memcmp(scene + y * kSceneW, s, kSceneW * 4) != 0;
+    memcpy(scene + y * kSceneW, s, kSceneW * 4);
+  }
+  if (changed) {
+    // blend only across the seam between two pixels: crisp, and all of one size
+    float k = fmaxf((float)w / kSceneW, (float)h / kSceneH);
+    static short at[kTitleMaxW * 2];
+    static uint16 part[kTitleMaxW * 2];
+    for (int pass = 0; pass < 2; pass++) {
+      // pass 0: where each column comes from; then the rows, one by one
+      int n = pass ? h : w, size = pass ? kSceneH : kSceneW;
+      for (int i = 0; i < n; i++) {
+        float p = fminf(fmaxf((i + 0.5f - n * 0.5f) / k + size * 0.5f - 0.5f, 0), size - 1.001f);
+        int j = (int)p, f = 256 * fminf(fmaxf((p - j - 0.5f) * k + 0.5f, 0), 1);
+        if (!pass) {
+          at[i] = j, part[i] = f;
+          continue;
+        }
+        const uint32 *a = scene + j * kSceneW, *b = a + kSceneW;
+        uint32 *d = big + i * w;
+        for (int x = 0; x < w; x++) {
+          int q = at[x], g = part[x];
+          uint32 c = 0;
+          for (int t = 0; t < 24; t += 8) {
+            int u = (a[q] >> t & 255) * (256 - g) + (a[q + 1] >> t & 255) * g;
+            int v = (b[q] >> t & 255) * (256 - g) + (b[q + 1] >> t & 255) * g;
+            c |= (uint32)((u * (256 - f) + v * f) >> 16) << t;
+          }
+          d[x] = c;
+        }
+      }
+    }
+  }
+  for (int y = 0; y < h; y++) {
+    uint32 *d = (uint32 *)(pixels + y * pitch);
+    const uint32 *s = front + (y / scale) * width;
+    memcpy(d, big + y * w, w * 4);
+    for (int x = 0; x < width && !black; x++) {
+      uint32 c = s[x] & 0xffffff;
+      if (c != key)
+        for (int i = 0; i < scale; i++) d[x * scale + i] = c;
+    }
+  }
+}
+
 enum { kGlowW = 128, kGlowH = 64 };  // in blocks of 4x4 pixels
 
 // One pass of a running average along a row or column, twice for a soft falloff.
@@ -2412,6 +2702,9 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
   bool was_active = g_active;
   bool was_world = g_world && was_active;
   g_active = g_world = false;
+  UpdateEnd(!was_active);
+  // it fades out here and is back at once in red; the light sees to that
+  if (HasFallen() && submodule_index == 3 && was_active && Room3D_IsLit()) g_zenv.ppu->brightness = 15;
   if (width <= kOverlayMaxW && height <= kOverlayMaxH && ShouldDrawWorld()) {
     g_world = true;
     kPitch = 0.80f;
@@ -2420,7 +2713,7 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
   }
   was_active &= !was_world;
   kPitch = 0.86f;
-  if (!ShouldDraw() || width > kOverlayMaxW || height > kOverlayMaxH)
+  if (!ShouldDraw() || width > kOverlayMaxW || height > kOverlayMaxH || ((IsVictory() || IsDying()) && !was_active))
     return;
 
   // The game scrolls to the room next door, which means nothing here. Show the
@@ -2439,8 +2732,9 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
   int tw = quadrant_fullsize_x == 2 ? 64 : 32, th = quadrant_fullsize_y == 2 ? 64 : 32;
   int org_x = tw == 64 ? 0 : (link_x_coord >> 8 & 1) * 32, org_z = th == 64 ? 0 : (link_y_coord >> 8 & 1) * 32;
   static int last_room = -1;
+  int room = IsVictory() ? last_room : dungeon_room_index;
   static bool usable;
-  bool moved = !was_active || dungeon_room_index != last_room || tw != g_tw || th != g_th ||
+  bool moved = !was_active || room != last_room || tw != g_tw || th != g_th ||
                org_x != g_org_x || org_z != g_org_z;
   bool changed = moved;
   // On the way in the tiles of the room come before their pixels and colors, which
@@ -2450,8 +2744,8 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
   uint8 now = ready | (g_zenv.ppu->brightness != 0) | (main_module_index == 7 && submodule_index == 0) << 1;
   changed |= now != ready;
   ready = now;
-  if (dungeon_room_index != last_room) {
-    last_room = dungeon_room_index;
+  if (room != last_room) {
+    last_room = room;
     TraceRoom(last_room);
   }
   g_tw = tw, g_th = th, g_org_x = org_x, g_org_z = org_z;
@@ -2462,14 +2756,21 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
     return;
   uint8 pal[256][3];
   BuildPalette(pal);
-  BuildRoomTexture(pal);
-  BuildBarTexture(pal);
-  BuildPotTexture();
+  if (!HasFallen()) {
+    BuildRoomTexture(pal);
+    BuildBarTexture(pal);
+    BuildPotTexture();
+  }
   // surroundings: the filler around the room, darkened
   for (int i = 0; i < 3; i++)
-    g_clear[i] = g_room_px[i] / 255.0f * (dung_want_lights_out ? 0.04f : 0.35f);
+    g_clear[i] = g_room_px[i] / 255.0f * (dung_want_lights_out ? 0.04f : g_open_sky ? 0.7f : 0.35f);
+  if (g_open_sky) {  // it is also seen through the walls
+    uint8 sky[3] = { g_room_px[0], g_room_px[1], g_room_px[2] };
+    for (int i = 0; i < g_tw * g_th * 64; i++)
+      if (!memcmp(&g_room_px[i * 4], sky, 3)) g_room_px[i * 4 + 3] = 0;
+  }
 
-  if (changed) {
+  if (FollowPegs(moved) || changed) {
     g_nvtx = 0;
     BuildRoom();
     g_room_end = g_nvtx;
@@ -2477,13 +2778,15 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
   g_nvtx = g_room_end;
   FollowTorches(moved);
   UpdateCharge(moved);
+  KeepFallen(true);
   BuildSprites(pal, UpdateLamp(moved));
+  KeepFallen(false);
   BuildGlows();
   BuildCharge();
 
   const Ppu *ppu = g_zenv.ppu;
   int fixed = IntMax(IntMax(ppu->fixedColorR, ppu->fixedColorG), ppu->fixedColorB);
-  g_dark = dung_want_lights_out ? fixed / 31.0f : 0;
+  if (!HasFallen()) g_dark = dung_want_lights_out ? fixed / 31.0f : 0;
   g_glow_level = ppu->brightness / 15.0f * (dung_want_lights_out ? 1.0f : (ppu->mathEnabled & 2) ? 1.0f - fixed / 31.0f : 1.0f);
   g_ticks++;
   UpdateMist(moved);
@@ -2492,9 +2795,10 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
   float x = LinkX(), z = LinkZ();
   float tx = tw == 32 ? 128 + (x + 8 - 128) * 0.22f : fminf(fmaxf(x + 8, 150), tw * 8 - 150);
   float tz = th == 32 ? 146 + (z + 24 - 152) * 0.22f : fminf(fmaxf(z + 14, 122), th * 8 - 112);
-  float k = moved ? 1.0f : 0.12f;
+  float k = moved ? 1.0f : g_end > 0 ? 0.045f : 0.12f;
+  if (HasFallen() && submodule_index < 13) tx = x + 8, tz = z + 24 - kEndAhead;  // he lies below the letters
   g_cam_x += (tx - g_cam_x) * k;
-  g_cam_y += (GroundAt(x + 8, z + 20) - g_cam_y) * k;
+  g_cam_y += (FloorBelow(x + 8, z + 20) - g_cam_y) * k;
   g_cam_z += (tz - g_cam_z) * k;
   g_focus_z += (z + 20 - g_focus_z) * k;
   g_active = true;
@@ -2509,7 +2813,6 @@ static GLuint g_scene_tex, g_scene_depth, g_scene_fbo;
 static GLuint g_blur_tex[4], g_blur_fbo[4];          // half size x2, quarter size x2
 static GLuint g_mist_tex, g_mist_fbo;                // a third of the size
 static int g_target_w, g_target_h;
-static bool g_effects;  // shadow maps and offscreen targets are usable
 
 static GLuint Compile(GLenum type, bool es, const char *body) {
   const char *src[2] = {
@@ -2667,6 +2970,8 @@ void Room3D_InitGL(bool opengl_es) {
     uniform vec3 spotColor[16];
     uniform float glow;
     uniform bool outdoor;
+    uniform vec4 fallen;     // Link on the floor; how far the light is gone
+    uniform vec3 fallenTint; // what is left of it
     uniform vec3 haze;
     uniform vec3 chargePos;
     uniform vec3 chargeColor;
@@ -2933,7 +3238,7 @@ void Room3D_InitGL(bool opengl_es) {
       vec4 c = texture(tex, p / size);
       if (c.a < 0.5) discard;
       if (mode == 4) {
-        color = vec4(c.rgb, 1.0);
+        color = vec4(c.rgb * shade, 1.0);
         return;
       }
       vec3 light = vec3(1.0);
@@ -2949,7 +3254,9 @@ void Room3D_InitGL(bool opengl_es) {
         if (outdoor) n = normalize(mix(n, vec3(0.0, 1.0, 0.0), smoothstep(0.75, 0.92, n.y)));
         light = lighting(pos, n, mode == 1);
       }
-      c.rgb *= (stands ? 1.0 : shade) * light;
+      c.rgb *= stands ? 1.0 : shade;
+      vec3 plain = c.rgb * (0.55 + 0.45 * min(light, 1.3));
+      c.rgb *= light;
       if (outdoor) c.rgb = mix(c.rgb, haze, smoothstep(540.0, 860.0, length(eye - pos)) * 0.8);
       if (outdoor && fog.y + fogEnd.z > 0.0) c.rgb = mix(c.rgb, fogColor, mist(pos));
       if (outdoor && sky.x > 0.0) {
@@ -2957,6 +3264,13 @@ void Room3D_InitGL(bool opengl_es) {
         float w = woods(pos.xz), near = length(pos.xz - vec2(fog.w, fogClear));
         c.rgb = mix(c.rgb, skyColor, wisps(pos) * sky.x * (1.0 - 0.85 * w));
         c.rgb += sunColor * (sky.y * glow * rays(pos) * (1.0 - 0.5 * w) * mix(0.6, 1.0, smoothstep(15.0, 90.0, near))) * (1.0 - 0.75 * min(c.rgb, 1.0));
+      }
+      if (fallen.w > 0.0) {
+        // a last light from above, on him alone
+        vec3 e = pos - fallen.xyz;
+        float r = length(vec3(e.x * 0.92, e.z, mode == 1 ? 0.0 : max(e.y, 0.0) * 1.1));
+        float beam = smoothstep(46.0, 12.0, r) * 0.80 + smoothstep(120.0, 20.0, r) * 0.16;
+        c.rgb = mix(c.rgb, c.rgb * fallenTint + plain * vec3(0.92, 0.98, 1.12) * beam, fallen.w);
       }
       color = vec4(c.rgb, 1.0);
     }
@@ -3325,7 +3639,7 @@ static void SetWeather(void) {
 // |half|: half the width and height seen at depth 1. Leaves the mist in g_mist_tex.
 static void DrawMist(int w, int h, const float eye[3], float half_h, float focus, const float range[2]) {
   GLuint p = g_mist_prog;
-  float v = g_glow_level, dark = dung_want_lights_out ? 0.34f : 1, t = g_ticks;
+  float v = g_glow_level * (1 - 0.8f * g_end), dark = dung_want_lights_out ? 0.34f : 1, t = g_ticks;
   float lamp = 1.9f * g_lamp_power, fire = 1.45f * g_fire_power;
   glBindFramebuffer(GL_FRAMEBUFFER, g_mist_fbo);
   glViewport(0, 0, IntMax(w / 3, 1), IntMax(h / 3, 1));
@@ -3355,6 +3669,40 @@ static void DrawMist(int w, int h, const float eye[3], float half_h, float focus
   glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
+// The letters of the game over: solid, turning a little, in front of everything.
+// Already in clip space. The game slides them in and lines them up.
+static void BuildEndText(void) {
+  enum { kLayers = 14 };
+  static const float kGrow = 1.75f, kMidY = 78, kThick = 7, kEye = 420;
+  float extra = (g_overlay_w - 256) * 0.5f;
+  for (int layer = 0; layer < kLayers; layer++) {
+    float t = layer / (kLayers - 1.0f);  // from the back to the front
+    for (int i = g_num_end_text - 1; i >= 0; i--) {
+      float u = (g_end_text[i].cell & 15) * 16, v = (g_end_text[i].cell >> 4) * 16, s = g_end_text[i].size;
+      float p[4][3], shade = t < 1 ? 0.22f + 0.30f * t : 1.0f, light[4] = { shade, shade, shade, shade };
+      if (s == 16) {  // the fairy stays with the text she points at
+        if (layer) continue;
+        for (int c = 0; c < 4; c++) {
+          p[c][0] = (g_end_text[i].x + extra + (c == 1 || c == 2) * s) / g_overlay_w * 2 - 1;
+          p[c][1] = 1 - (g_end_text[i].y + (c > 1) * s) / g_overlay_h * 2, p[c][2] = 0, light[c] = 1;
+        }
+      } else {
+        float mid = (g_end_text[i].x + 4 - 128) * kGrow, turn = 0.42f * sinf(g_ticks * 0.035f - mid * 0.012f);
+        float gleam = sinf(g_ticks * 0.05f - mid * 0.022f), cs = cosf(turn), sn = sinf(turn);
+        if (t == 1) shade = 1.05f + 0.25f * turn + 0.45f * fmaxf(gleam - 0.8f, 0) * 5;
+        for (int c = 0; c < 4; c++) {
+          float x = (c == 1 || c == 2 ? 4 : -4) * kGrow, z = (t - 0.5f) * kThick;
+          float y = (g_end_text[i].y + (c > 1) * 8 - 0x5f) * kGrow + kMidY - g_overlay_h * 0.5f;
+          float wx = mid + x * cs + z * sn, wz = z * cs - x * sn, k = kEye / (kEye - wz);
+          p[c][0] = wx * k / g_overlay_w * 2, p[c][1] = -y * k / g_overlay_h * 2, p[c][2] = 0;
+          light[c] = shade * (t < 1 ? 1 : g_end_text[i].y + (c > 1) * 8 > 0x5f ? 0.86f : 1.12f);
+        }
+      }
+      Quad(p, (float[4][2]){ {u, v}, {u + s, v}, {u + s, v + s}, {u, v + s} }, light);
+    }
+  }
+}
+
 void Room3D_Render(int drawable_width, int drawable_height,
                    int vp_x, int vp_y, int vp_w, int vp_h) {
   float m[16];
@@ -3363,6 +3711,8 @@ void Room3D_Render(int drawable_width, int drawable_height,
   Quad((float[4][3]){ {-1, 1, 0}, {1, 1, 0}, {1, -1, 0}, {-1, -1, 0} },
        (float[4][2]){ {0, 0}, {g_overlay_w, 0}, {g_overlay_w, g_overlay_h}, {0, g_overlay_h} },
        (float[4]){ 1, 1, 1, 1 });
+  BuildEndText();
+  int letters = g_nvtx;
 
   int room_w = g_world ? kWTexW : g_tw * 8, room_h = g_world ? kWTexH : (g_th + kBarRows + kPotRows) * 8;
   static bool had_world;
@@ -3419,7 +3769,8 @@ void Room3D_Render(int drawable_width, int drawable_height,
   }
 
   glViewport(0, 0, drawable_width, drawable_height);
-  glClearColor(g_clear[0], g_clear[1], g_clear[2], 1.0f);
+  float left = 1 - 0.85f * g_end;
+  glClearColor(g_clear[0] * left, g_clear[1] * left, g_clear[2] * left, 1.0f);
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
   float view_dir[3] = { 0, -sinf(kPitch), -cosf(kPitch) };
@@ -3467,7 +3818,10 @@ void Room3D_Render(int drawable_width, int drawable_height,
       if (night) glUniform3f(Loc(g_prog, "ambient"), 0.62f, 0.66f, 0.80f), glUniform3f(Loc(g_prog, "sunColor"), 0.20f, 0.26f, 0.36f);
       else glUniform3f(Loc(g_prog, "ambient"), 0.68f, 0.70f, 0.78f), glUniform3f(Loc(g_prog, "sunColor"), 0.62f, 0.55f, 0.40f);
     }
-    glUniform1f(Loc(g_prog, "glow"), g_glow_level);
+    glUniform1f(Loc(g_prog, "glow"), g_glow_level * (1 - 0.85f * g_end));
+    glUniform4f(Loc(g_prog, "fallen"), g_link_at[0], g_link_at[1] - 12, g_link_at[2], g_end);
+    float red = g_end_red;
+    glUniform3f(Loc(g_prog, "fallenTint"), 0.10f + 0.62f * red, 0.12f - 0.01f * red, 0.21f - 0.08f * red);
     float cc[3], cp = g_charge * (0.75f + 0.35f * g_charge_full * (1 + 0.2f * sinf(g_ticks * 0.35f)));
     ChargeColor(cc);
     if (g_charge < 0.03f) cp = 0;
@@ -3532,7 +3886,7 @@ void Room3D_Render(int drawable_width, int drawable_height,
     BindTexture(1, g_scene_depth);
     BindTexture(0, g_scene_tex);
     glUniform4f(Loc(g_post_prog, "lens"), kNear, kFar, focus, g_fade);
-    glUniform2f(Loc(g_post_prog, "range"), range[0], range[1]);
+    glUniform2f(Loc(g_post_prog, "range"), range[0] * (1 + g_end), range[1] * (1 + g_end));
     glUniform1f(Loc(g_post_prog, "rim"), g_world ? 0.75f : 0.0f);
     float cw = m[3] * g_link_at[0] + m[7] * g_link_at[1] + m[11] * g_link_at[2] + m[15];
     glUniform4f(Loc(g_post_prog, "charge"),
@@ -3554,8 +3908,14 @@ void Room3D_Render(int drawable_width, int drawable_height,
   glViewport(vp_x, vp_y, vp_w, vp_h);
   glUniformMatrix4fv(loc_mvp, 1, GL_FALSE, kIdentity);
   glUniform2f(loc_size, g_overlay_w, g_overlay_h);
+  if (letters > sprites_end + 6) {
+    glUniform2f(loc_size, kAtlasW, kAtlasH);
+    glBindTexture(GL_TEXTURE_2D, g_tex[1]);
+    glDrawArrays(GL_TRIANGLES, sprites_end + 6, letters - sprites_end - 6);
+    glUniform2f(loc_size, g_overlay_w, g_overlay_h);
+  }
   glBindTexture(GL_TEXTURE_2D, g_tex[2]);
-  glDrawArrays(GL_TRIANGLES, sprites_end, g_nvtx - sprites_end);
+  glDrawArrays(GL_TRIANGLES, sprites_end, 6);
   glBindVertexArray(0);
   g_nvtx = sprites_end;
 }

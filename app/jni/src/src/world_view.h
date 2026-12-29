@@ -62,6 +62,9 @@ enum {
 // height at every tile, in pixels. NULL until then.
 const float *World_Heights(void);
 
+// The colors of the moment were changed after the frame began.
+void World_NewColors(void);
+
 // Where a river or a cliff is drawn two tiles further along in the next area.
 typedef struct WorldSeam {
   uint8 across;          // 0: the line between the areas goes down, 1: it goes to the right

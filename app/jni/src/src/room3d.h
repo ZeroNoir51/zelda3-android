@@ -15,8 +15,14 @@ bool Room3D_IsActive(void);
 // Lets the gold of the title screen shine on what is around it. Changes the
 // finished 2d frame, |scale| pixels for each of the game's.
 void Room3D_TitleGlow(uint8 *pixels, int pitch, int width, int height, int scale);
+// The landscape of the title screen is there, and smaller than the picture.
+bool Room3D_HasTitleScene(int width, int height);
+// Draws the title like ZeldaDrawPpuFrame does, with the landscape grown to fill the picture.
+void Room3D_DrawTitle(uint8 *pixels, int pitch, int width, int height, int scale, uint32 render_flags);
 // 3d is switched on, whether or not this place is shown that way.
 bool Room3D_IsOn(void);
+// The same, with light and shadows.
+bool Room3D_IsLit(void);
 // Whether this renderer can show rooms in 3d at all.
 bool Room3D_IsAvailable(void);
 
