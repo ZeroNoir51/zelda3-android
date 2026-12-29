@@ -29,6 +29,6 @@ The list from the first test versions has been worked through. The fixes were ch
 
 ## Still open
 
-- Most dungeons are still 2D: only the castle, its sewers and the Eastern Palace are in 3D.
+- Most dungeons are still 2D: only the castle, its sewers, the Eastern Palace and the Desert Palace are in 3D.
 - One river gets narrow all at once at the border between two areas, east of the village.
 - The speed of the clouds, the sun rays and the mist has not been measured on a device.
