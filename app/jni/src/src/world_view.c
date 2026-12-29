@@ -231,6 +231,26 @@ const uint16 *World_SpriteColors(const WorldArea *a) {
 }
 
 static bool IsMountain(int head);
+
+static void FindTreeColors(WorldArea *a) {
+  int count[8] = { 0 }, best = 0;
+  for (int y = 0; y < a->tiles; y++)
+    for (int x = 0; x < a->tiles; x++)
+      if ((a->map[y][x] & 0x1ff) == 0x12) count[a->map[y][x] >> 10 & 7]++;
+  for (int i = 1; i < 8; i++)
+    if (count[i] > count[best]) best = i;
+  a->tree_pal = count[best] ? best : -1;
+  a->tree_mask = 0;
+  for (int t = 0; t < 0x40; t++) {
+    if ((t & 15) > (t < 16 ? 5 : 2)) continue;
+    for (int y = 0; y < 8; y++)
+      for (int x = 0; x < 8; x++) {
+        uint32 w = (a->gfx[t * 16 + y] | (uint32)a->gfx[t * 16 + y + 8] << 16) >> x;
+        a->tree_mask |= 1 << ((w & 1) | (w >> 7 & 2) | (w >> 14 & 4) | (w >> 21 & 8));
+      }
+  }
+}
+
 static void LoadArea(int head) {
   WorldArea *a = &g_areas[head];
   memcpy(g_ram_copy, g_ram, sizeof(g_ram_copy));
@@ -262,6 +282,7 @@ static void LoadArea(int head) {
     for (int x = 0; x < a->tiles; x++)
       a->map[y][x] = map8[dung_bg2[(y >> 1) * 64 + (x >> 1)] * 4 + (y & 1) * 2 + (x & 1)];
   memcpy(a->sprite_pal, aux_palette_buffer + 128, sizeof(a->sprite_pal));
+  FindTreeColors(a);
   LoadFigures(a);
   a->ready = true, a->touched = false;
 
@@ -342,6 +363,16 @@ static inline int MixArea(const uint16 *p, const uint16 *q, int v, int color, in
     if (abs((p[v] >> s & 31) - (q[v] >> s & 31)) > 6)
       return color;
   return Mix(color, q[v], t);
+}
+
+// The colors of a tile in the next area: p in this one. The big trees are the same
+// everywhere, whatever their colors: those always mix.
+static void NextColors(uint16 out[16], const uint16 *p, int base, uint16 trees, const WorldArea *b) {
+  const uint16 *q = LivePalette(b), *r = q + (b->tree_pal < 0 ? 0 : b->tree_pal * 16);
+  if (b->tree_pal < 0) trees = 0;
+  q += base * 16;
+  for (int i = 0; i < 16; i++)
+    out[i] = trees >> i & 1 ? r[i] : MixArea(p, q, i, p[i], 256);
 }
 
 // How much of a neighbor's colors there is |d| pixels from the border.
@@ -472,6 +503,54 @@ static int WoodsKind(int t) {
   return 0;
 }
 
+// The Skull Woods use the same numbers for something else: tall grass with an edge
+// all around, skulls, and rib cages to walk through.
+static int SkullWoodsKind(int t) {
+  static const uint16 kTree[] = { 0x112, 0x113, 0x168, 0x169, 0x178, 0x179, 0x142, 0x143, 0x105, 0x144, 0x106, 0x126 };
+  static const uint16 kRibs[] = { 0x150, 0x160, 0x100, 0x13f, 0x10e, 0x11e, 0x11f, 0x16b, 0x10f };
+  static const uint16 kSkull[] = { 0x12d, 0x120, 0x101, 0x141, 0x111, 0x151, 0x14d, 0x131, 0x121, 0x161, 0x110, 0x12e,
+    0x114, 0x115, 0x12a, 0x12b, 0x124, 0x125, 0x156, 0x157, 0x134, 0x135, 0x166, 0x167, 0x122, 0x123, 0x176, 0x177,
+    0x132, 0x133, 0x116, 0x17a, 0x146, 0x147, 0x16d };
+  for (int i = 0; i < countof(kTree); i++) if (kTree[i] == t) return kWorldTree;
+  for (int i = 0; i < countof(kRibs); i++) if (kRibs[i] == t) return kWorldRibs;
+  for (int i = 0; i < countof(kSkull); i++) if (kSkull[i] == t) return kWorldHouse;
+  return 0;
+}
+
+// The houses in ruins of the dark world, drawn with numbers that are something else in other places.
+static bool IsRuin(int t) {
+  static const uint16 kRuin[] = { 0x10d, 0x11d, 0x11e, 0x12d, 0x13b, 0x13d, 0x143, 0x144, 0x163, 0x166, 0x16a, 0x173, 0x17a, 0x17c, 0x17d };
+  for (int i = 0; i < countof(kRuin); i++) if (kRuin[i] == t) return true;
+  return false;
+}
+
+// The big stone faces of the desert, with their stairs, and the sanctuary. -1: none of them.
+static int LandmarkKind(int t, int head, bool solid) {
+  static const uint16 kStairs[] = { 0x144, 0x147, 0x154, 0x16a, 0x17a };
+  static const uint16 kFace[] = { 0x100, 0x101, 0x110, 0x111, 0x120, 0x121, 0x134, 0x135, 0x143, 0x145, 0x146, 0x148, 0x149, 0x14a,
+    0x14c, 0x14d, 0x14e, 0x155, 0x157, 0x158, 0x159, 0x15a, 0x15b, 0x15c, 0x15d, 0x15e, 0x167, 0x168, 0x169, 0x16b, 0x16f, 0x175,
+    0x176, 0x177, 0x178, 0x179, 0x17b, 0x17f };
+  static const uint16 kGraves[] = { 0x107, 0x117, 0x127, 0x108, 0x118, 0x128, 0x144, 0x154, 0x174 };
+  if (head == 0x30) {
+    for (int i = 0; i < countof(kStairs); i++) if (kStairs[i] == t) return 0;
+    for (int i = 0; i < countof(kFace); i++) if (kFace[i] == t) return kWorldHouse;
+  } else if (head == 0x13 && (solid || t == 0x10c || t == 0x11c)) {  // and its steps
+    for (int i = 0; i < countof(kGraves); i++) if (kGraves[i] == t) return -1;
+    return kWorldHouse;
+  }
+  return -1;
+}
+
+static int SkullWoodsSlope(int t, float *x, float *y) {
+  if (t == 0x139) *y = -1;                                             // the edge of the grass, from the front
+  else if (t == 0x107) *y = 1;                                         // from the back
+  else if (t == 0x108 || t == 0x118) *x = 1;                           // from the side
+  else if (t == 0x128 || t == 0x138) *x = *y = 0.5f;
+  else if (t == 0x14c || t == 0x12c || t == 0x119) *x = 0.5f, *y = -0.5f;
+  else return t >= 0x40 && SkullWoodsKind(t) ? 2 : 0;
+  return 1;
+}
+
 static bool IsMountain(int head) { return head == 3 || head == 5 || head == 7; }
 
 // Whether the area gives this number to the dark rock below the usual cliffs.
@@ -485,7 +564,8 @@ static bool IsDeepRock(int t, int head) {
 static int TileSlope(uint16 e, int head, float *gx, float *gy) {
   int t = e & 0x1ff, col = t & 15, row = t >> 4, at = g_tile_attr[t], kind = 1;
   float x = 0, y = 0;
-  if (row >= 4 && row <= 7 && col < 2) y = -1;                       // seen from the front
+  if (head == 0x40 && (t < 0x40 || (t >= 0x100 && t < 0x180))) kind = SkullWoodsSlope(t, &x, &y);
+  else if (row >= 4 && row <= 7 && col < 2) y = -1;                       // seen from the front
   else if (t == 0xb0 || t == 0xb1 || t == 0x88 || t == 0x89) y = -1;
   else if (row >= 4 && row <= 7 && col < 4) x = y = -1;              // front, diagonal
   else if (t == 0xa0 || t == 0xa1) x = y = -0.5f;
@@ -560,6 +640,67 @@ static double Dot(const float *a, const float *b) {
   return s;
 }
 
+enum { kMaxSeams = 48 };
+static WorldSeam g_seams[2][kMaxSeams];
+static int g_num_seams[2];
+
+// What a tile is, as far as it has to go on in the next area.
+static int SeamClass(uint16 e, int kind) {
+  int t = e & 0x1ff, at = g_tile_attr[t];
+  if (t < 0x40 || (t >= 0xc0 && t < 0x1c0 && BlocksWay(at))) return 0;  // things
+  return kind == 1 ? 1 : at == 8 ? 2 : t >= 0x1c0 && kind == 2 ? 3 : 4;
+}
+
+static void FindSeams(int world, const uint8 *kind) {
+  const uint16 *grid = g_grid[world];
+  const uint8 *head = g_grid_head[world];
+  int n = 0;
+  for (int across = 0; across < 2; across++) {
+    int along = across ? 1 : kW, over = across ? kW : 1;
+    for (int line = 64; line < kW; line += 64) {
+      uint8 a[kW], b[kW];
+      const int first = (line - 1) * over;
+      for (int k = 0; k < kW; k++) {
+        int i = first + k * along, j = i + over;
+        a[k] = SeamClass(grid[i], kind[i]), b[k] = SeamClass(grid[j], kind[j]);
+        if (head[i] == head[j]) a[k] = b[k] = 0;
+      }
+      for (int k = 4; k < kW - 4; k++) {
+        if (a[k] == b[k] || !a[k] || !b[k]) continue;
+        int end = k, best = 0;
+        while (end + 2 < kW - 4 && end - k < 14 && (a[end + 1] != b[end + 1] || a[end + 2] != b[end + 2]) && a[end + 1] && b[end + 1]) end++;
+        for (int s = -2; s <= 2 && !best; s += 4) {  // a single tile is not seen
+          bool fits = end - k + 1 >= abs(s), edge = false;
+          // what comes before goes on for longer on one side, and from there on both are the same
+          for (int m = k; m < k + abs(s) && fits; m++) fits = s > 0 ? b[m] == a[k - 1] : a[m] == b[k - 1];
+          for (int m = IntMax(k, k + s - 1); m <= end + 1 && fits; m++) {
+            int c = (m - s) >> 6 == k >> 6 ? a[m - s] : 0, d = m >> 6 == k >> 6 ? b[m] : 0;
+            if (c && d) fits = c == d, edge |= c == 1 || c == 3;
+          }
+          if (fits && edge) best = s;
+        }
+        // not across the corner where four areas meet
+        if (best && k >> 6 == end >> 6 && n < kMaxSeams)
+          g_seams[world][n++] = (WorldSeam){ across, best, line, k, end + 1 };
+        k = end + abs(best);
+      }
+    }
+  }
+  g_num_seams[world] = n;
+  SDL_Log("world: %d seams in %d", n, world);
+}
+
+const WorldSeam *World_Seams(int *count) {
+  *count = g_num_seams[g_dark > 0];
+  return g_seams[g_dark > 0];
+}
+
+// Whether a river or a cliff goes on from one area to the next.
+static bool GoesOn(const uint16 *grid, const uint8 *kind, const float *gx, const float *gy, int i, int j) {
+  if (kind[i] == 1 && kind[j] == 1) return gx[i] == gx[j] && gy[i] == gy[j];
+  return g_tile_attr[grid[i] & 0x1ff] == 8 && g_tile_attr[grid[j] & 0x1ff] == 8;
+}
+
 static void SolveHeights(int world, Level *lv, int count, float *mem) {
   enum { N = kW * kW };
   const uint16 *grid = g_grid[world];
@@ -584,6 +725,24 @@ static void SolveHeights(int world, Level *lv, int count, float *mem) {
       }
     }
   }
+  // a cliff goes on behind the big trees in front of it, to where it comes out again or the area ends
+  for (int y = 0; y < kW; y++) {
+    for (int x = 0, end; x < kW; x = end + 1) {
+      end = x;
+      while (end < kW && (grid[y * kW + end] & 0x1ff) < 0x40 && head[y * kW + end] == head[y * kW + x]) end++;
+      if (end == x || end - x > 12) continue;
+      int i = y * kW + x, j = y * kW + end - 1, face[2];
+      for (int k = 0; k < 2; k++) {
+        int n = k ? j + 1 : i - 1;
+        bool out = k ? end == kW || head[n] != head[j] : x == 0 || head[n] != head[i];
+        face[k] = out ? 0 : kind[n] == 1 && gx[n] == 0 ? (int)gy[n] : 9;
+      }
+      int slope = face[0] ? face[0] : face[1];  // -1 from the front, 1 from the back
+      if (abs(slope) != 1 || (face[1] && face[1] != slope)) continue;
+      for (; i <= j; i++) kind[i] = 1, gx[i] = 0, gy[i] = slope;
+    }
+  }
+  FindSeams(world, kind);
   Level *l = lv;
   memset(l->b, 0, N * sizeof(float));
   for (int i = 0; i < N; i++) l->diag[i] = 1e-6f;
@@ -595,13 +754,36 @@ static void SolveHeights(int world, Level *lv, int count, float *mem) {
       if (v ? j >= N : i % kW == kW - 1) continue;
       float a = v ? gy[i] : gx[i], b = v ? gy[j] : gx[j], d = (a + b) * 4, w = kind[i] == 2 || kind[j] == 2 ? 0.03f : 1;
       // neighboring areas don't always fit together
-      if (head[i] != head[j] && (BlocksWay(g_tile_attr[grid[i] & 0x1ff]) || BlocksWay(g_tile_attr[grid[j] & 0x1ff]))) {
+      if (head[i] != head[j] && !GoesOn(grid, kind, gx, gy, i, j) && (BlocksWay(g_tile_attr[grid[i] & 0x1ff]) || BlocksWay(g_tile_attr[grid[j] & 0x1ff]))) {
         w = 0.02f;
         if (a == 0 || b == 0) d = 0;
       }
       *weight = w;
       l->diag[i] += w, l->diag[j] += w;
       l->b[i] -= w * d, l->b[j] += w * d;
+    }
+  }
+  // what is shifted from one area to the next is as high as its other half, not as what is beside it
+  for (int n = 0; n < g_num_seams[world]; n++) {
+    const WorldSeam *s = &g_seams[world][n];
+    int along = s->across ? 1 : kW, over = s->across ? kW : 1;
+    float *weight = s->across ? l->down : l->right;
+    const float *slope = s->across ? gx : gy;
+    for (int k = s->from - 1; k <= s->to; k++) {
+      int i = (s->line - 1) * over + k * along, j = i + over, m = i;
+      float d = 0, w = 1;
+      for (int r = 0; r < abs(s->shift); r++) {
+        int next = s->shift > 0 ? m - along : m + along;
+        d += (slope[m] + slope[next]) * (s->shift > 0 ? -4 : 4);
+        if (kind[m] == 2 || kind[next] == 2) w = 0.03f;
+        m = next;
+      }
+      if (kind[j] == 2) w = 0.03f;
+      float old = weight[i], oa = s->across ? gy[i] : gx[i], ob = s->across ? gy[j] : gx[j], od = (oa + ob) * 4;
+      if (old == 0.02f && (oa == 0 || ob == 0)) od = 0;
+      l->b[i] += old * od - w * d, l->b[j] -= old * od - w * d;
+      l->diag[i] += w - old, l->diag[j] += w - old;
+      weight[i] = w;
     }
   }
   for (int k = 1; k < count; k++) {
@@ -707,7 +889,10 @@ int World_ObjectKind(uint16 e, int head) {
     return at || e & 0x2000 || (t >= 0xcd && t <= 0xcf) || (t >= 0xdd && t <= 0xdf) || t == 0xee || t >= 0xfe ? kWorldHouse : 0;
   }
   if (t < 0x180) {
-    if ((head & 63) == 0) return WoodsKind(t);
+    if ((head & 63) == 0) return g_dark > 0 ? SkullWoodsKind(t) : WoodsKind(t);
+    int landmark = g_dark > 0 ? -1 : LandmarkKind(t, head & 63, at || e & 0x2000);
+    if (landmark >= 0) return landmark;
+    if (g_dark > 0 && ((head & 63) == 0x18 || (head & 63) == 0x22) && IsRuin(t)) return kWorldHouse;
     if (IsDeepRock(t, head) || IsCastle(head | (g_dark & 0x40), t) || at == 0x22 || at == 0x29) return 0;
     return at || e & 0x2000 ? kWorldBlock : 0;
   }
@@ -747,10 +932,13 @@ void World_DrawTile(uint8 *px, int stride, int tx, int ty, uint16 e, const uint8
     if (!v) v = a;
     if (!d) d = th ? h : v;
     if (h != a || v != a || d != a) {
-      const uint16 *ph = LivePalette(h) + base * 16, *pv = LivePalette(v) + base * 16, *pd = LivePalette(d) + base * 16;
+      uint16 ch[16], cv[16], cd[16], *pv = cv, *pd = cd;
+      uint16 trees = base == a->tree_pal && World_ObjectKind(e, a->area & 0x3f) == kWorldTree ? a->tree_mask : 0;
+      NextColors(ch, pal, base, trees, h);
+      if (v == h) pv = ch; else NextColors(cv, pal, base, trees, v);
+      if (d == h) pd = ch; else if (d == v) pd = pv; else NextColors(cd, pal, base, trees, d);
       for (int i = 0; i < 16; i++)
-        mixed[i] = Mix(MixArea(pal, ph, i, pal[i], th),
-                       Mix(MixArea(pal, pv, i, pal[i], 256), MixArea(pal, pd, i, pal[i], 256), th), tv);
+        mixed[i] = !tv ? Mix(pal[i], ch[i], th) : Mix(Mix(pal[i], ch[i], th), Mix(pv[i], pd[i], th), tv);
       pal = mixed;
     }
   }

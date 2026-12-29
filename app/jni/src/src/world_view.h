@@ -42,6 +42,8 @@ typedef struct WorldArea {
   int num_figures, num_pieces;
   WorldFigure figures[48];
   WorldPiece *pieces;
+  int tree_pal;       // colors of its big trees, or -1
+  uint16 tree_mask;   // those that the treetops use
 } WorldArea;
 
 // Called before the lines of a frame are drawn. Returns whether the picture
@@ -54,11 +56,19 @@ enum {
   kWorldTiles = 512,  // tiles per side
   // things that stand on the ground
   kWorldTree = 1, kWorldHouse, kWorldBlock, kWorldSmall, kWorldRock, kWorldPost, kWorldSlab,
-  kWorldStump,
+  kWorldStump, kWorldRibs,
 };
 // For the 3d view, once the outdoors is on the screen and all is worked out:
 // height at every tile, in pixels. NULL until then.
 const float *World_Heights(void);
+
+// Where a river or a cliff is drawn two tiles further along in the next area.
+typedef struct WorldSeam {
+  uint8 across;          // 0: the line between the areas goes down, 1: it goes to the right
+  int8 shift;            // tiles from where it is before the line to where it is after it, 2 or -2
+  int16 line, from, to;  // in tiles; what is shifted goes from |from| to |to|
+} WorldSeam;
+const WorldSeam *World_Seams(int *count);
 uint16 World_Tile(int tx, int ty, int *head);
 int World_ObjectKind(uint16 e, int head);
 void World_DrawTile(uint8 *px, int stride, int tx, int ty, uint16 e, const uint8 lut[3][32]);

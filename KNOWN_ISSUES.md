@@ -17,6 +17,11 @@ The list from the first test versions has been worked through. The fixes were ch
 13. Rain on water that looked the same as on the ground.
 14. Charged sword and its trail hidden by chests, pots and other objects.
 15. Link and the soldiers drawn above the railings of the castle.
+16. Broken ground in the Skull Woods (dark world).
+17. Treetops cut at the border between two areas.
+18. Thin cuts in houses, hedges and cliffs, and the broken sanctuary and desert statues.
+19. Steps in the river banks at the border between two areas.
+20. Mended ground that went back to how it was as soon as the water moved.
 
 ## Not faults
 
@@ -24,7 +29,6 @@ The list from the first test versions has been worked through. The fixes were ch
 
 ## Still open
 
-- Most dungeons are still 2D.
-- The Skull Woods (dark world) have broken pieces of ground.
-- Treetops can be cut at the border between two areas, and thin cuts are left in a ruined house and between some rocks.
+- Most dungeons are still 2D: only the castle, its sewers and the Eastern Palace are in 3D.
+- One river gets narrow all at once at the border between two areas, east of the village.
 - The speed of the clouds, the sun rays and the mist has not been measured on a device.

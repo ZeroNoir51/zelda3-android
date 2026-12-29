@@ -18,7 +18,13 @@ static uint8 g_world_px[kWTexW * kWTexH * 4];
 static bool g_world_dirty;               // the texture has to be sent again
 static int g_wx, g_wy;                   // first tile of the piece
 static uint16 g_wmap[kWRows][kWCols], g_wfill[kWRows][kWCols];
+static uint16 g_wcliff[kWRows][kWCols];  // the cliff that goes on behind a thing, or 0
 static uint8 g_wkind[kWRows][kWCols];
+// Treetops cut off where two areas meet are drawn whole, over what is there.
+enum { kMaxOver = 8 };
+typedef struct Over { uint16 tile; int16 x, y; } Over;  // and where in the world its colors are from
+static Over g_wover[kWRows][kWCols][kMaxOver];
+static uint8 g_wnover[kWRows][kWCols], g_wbare[kWRows][kWCols];  // bare: there was no thing here
 static int16 g_wfoot[kWRows][kWCols];    // row where the thing on this tile touches the ground
 static uint8 g_wcap[kWRows][kWCols];     // how far up it goes before leaning back
 // Whether what stands on this row goes on across this line between two columns.
@@ -50,9 +56,13 @@ static bool ShouldDrawWorld(void) {
 
 // How a thing rises from its foot: straight up at first, then leaning back.
 static float RiseOf(int kind, int cap, float s) {
-  static const float kLean[] = { 0, 0, 0.45f, 0, 0, 0, 0, 0, 0 };
+  static const float kLean[] = { 0, 0, 0.45f, 0, 0, 0, 0, 0, 0, 0 };
   if (kind == kWorldTree) return cap * (1 - expf(-s / cap));  // round, without a fold
   return s <= cap ? s : cap + fminf((s - cap) * kLean[kind], 50);
+}
+
+static bool IsSkullWoods(int x, int y) {
+  return g_wx + x < 128 && g_wy + y < 128 && savegame_is_darkworld & 0x40;
 }
 
 static bool IsPlainGround(int t) {
@@ -65,15 +75,75 @@ static bool IsPlainGround(int t) {
 static uint16 FindFill(int x, int y) {
   static uint16 last = 0x1e3;
   static const int8 kDirs[4][2] = { {0, 1}, {-1, 0}, {1, 0}, {0, -1} };
-  for (int r = 1; r < 24; r++) {
+  // first only what is right next to it, not beyond the edge of a path or a cliff
+  int stopped = 0;
+  const WorldArea *own = World_AreaAt((g_wx + x) * 8, (g_wy + y) * 8);
+  int head = own ? own->area : -1;
+  // and in the end anything: a path only if there is no grass
+  for (int n = 0; n < 23 * 3; n++) {
+    int r = n % 23 + 1, pass = n / 23;
+    if (r == 1) stopped = 0;
     for (int k = 0; k < 4; k++) {
       int i = x + kDirs[k][0] * r, j = y + kDirs[k][1] * r;
+      if (stopped >> k & 1) continue;
       if (i < 0 || j < 0 || i >= kWCols || j >= kWRows || g_wkind[j][i] || g_wmap[j][i] == 0xffff) continue;
-      if (IsPlainGround(g_wmap[j][i] & 0x1ff) || ((g_wmap[j][i] & 0x1ff) == 0x100 && g_wx + i < 128 && g_wy + j < 128))
+      // another area may have something else with that number
+      if (pass < 2 && World_AreaAt((g_wx + i) * 8, (g_wy + j) * 8) != own) continue;
+      if (IsSkullWoods(i, j)) {
+        int t = g_wmap[j][i] & 0x1ff;
+        if (t == 0x13c || t == 0x137 || t == 0x136 || t == 0x145) return last = g_wmap[j][i];
+        continue;
+      }
+      int t = g_wmap[j][i] & 0x1ff;
+      if (pass == 1 && (t == 0xba || t == 0xbb || t == 0xab) && head != 0x30) continue;  // the desert has no other ground
+      if (pass < 2 && head == 0x30 && g_wkind[y][x] == kWorldHouse && t != 0xba && t != 0xbb && t != 0xab) continue;
+      if (IsPlainGround(t) || (t == 0x100 && g_wx + i < 128 && g_wy + j < 128))
         return last = g_wmap[j][i];
+      if (pass == 0) stopped |= 1 << k;
     }
   }
   return last;
+}
+
+// A cliff seen from the front, from the grass at its top to that at its bottom, or its rim from the back.
+static bool IsCliffFace(int t) {
+  return (t >= 0x40 && t < 0x80 && (t & 15) < 2) || t == 0xb0 || t == 0xb1 || t == 0x5c || t == 0x6d ||
+         t == 0x4c || t == 0x7d;
+}
+
+// What is carved into the cliff over a cave in the desert is only painted on it.
+static void FindCarvings(void) {
+  for (int y = 0; y < kWRows; y++) {
+    for (int x = 1, end; x < kWCols; x = end + 1) {
+      end = x;
+      while (end < kWCols && g_wkind[y][end] == kWorldBlock) end++;
+      if (end == x || end - x > 8 || end == kWCols) continue;
+      if (g_wkind[y][x - 1] || g_wkind[y][end] || (!IsCliffFace(g_wmap[y][x - 1] & 0x1ff) && !IsCliffFace(g_wmap[y][end] & 0x1ff))) continue;
+      const WorldArea *a = World_AreaAt((g_wx + x) * 8, (g_wy + y) * 8);
+      if (!a || a->area != 0x30) continue;
+      memset(&g_wkind[y][x], 0, end - x);
+    }
+  }
+}
+
+// The cliff behind a tree, if one goes on there: the tile it has in this row.
+static uint16 FindCliff(int x, int y) {
+  const WorldArea *own = World_AreaAt((g_wx + x) * 8, (g_wy + y) * 8);
+  uint16 found = 0;
+  if (g_wkind[y][x] != kWorldTree) return 0;
+  for (int d = -1; d <= 1; d += 2) {
+    for (int i = x + d; abs(i - x) <= 13; i += d) {
+      if (i < 0 || i >= kWCols || World_AreaAt((g_wx + i) * 8, (g_wy + y) * 8) != own) break;
+      if (g_wkind[y][i] && !g_wbare[y][i]) continue;
+      if (!IsCliffFace(g_wmap[y][i] & 0x1ff)) return 0;
+      // its tiles go in pairs
+      int j = (i - x) & 1 ? i + d : i;
+      if (j < 0 || j >= kWCols || (g_wkind[y][j] && !g_wbare[y][j]) || !IsCliffFace(g_wmap[y][j] & 0x1ff)) j = i;
+      found = g_wmap[y][j];
+      break;
+    }
+  }
+  return found;
 }
 
 // The stumps of the big trees use tiles from among those of the houses.
@@ -89,10 +159,41 @@ static void FindStumps(void) {
   }
 }
 
+// The front of some houses is drawn with other tiles than the rest of them.
+static void FindFronts(void) {
+  static const uint16 kFront[] = { 0x102, 0x111, 0x120, 0x123, 0x121, 0x131 };
+  for (int y = 1; y < kWRows; y++)
+    for (int x = 0; x < kWCols; x++)
+      for (int i = 0; i < countof(kFront) && g_wkind[y][x] == kWorldBlock && g_wkind[y - 1][x] == kWorldHouse; i++)
+        if ((g_wmap[y][x] & 0x1ff) == kFront[i]) g_wkind[y][x] = kWorldHouse;
+}
+
+// The crates in the village stand right in front of a hedge.
+static bool IsCrateTop(int x, int y) {
+  int t = g_wmap[y][x] & 0x1ff;
+  if (t != 0x126 && t != 0x127) return false;
+  const WorldArea *a = World_AreaAt((g_wx + x) * 8, (g_wy + y) * 8);
+  return a && (a->area & 63) == 0x18;
+}
+
+// Whether the outline of a tree at this spot touches a cliff seen from the side.
+static bool IsBesideRock(int x, int y) {
+  int i = g_wmap[y][x] & 0x4000 ? x + 1 : x - 1;
+  if (i < 0 || i >= kWCols) return true;
+  int t = g_wmap[y][i] & 0x1ff;
+  return !g_wkind[y][i] && t >= 0x44 && t < 0x78 && (t & 15) >= 4 && (t & 15) <= 6;
+}
+
 static void FindThings(void) {
-  static const uint8 kCap[] = { 0, 72, 28, 28, 16, 32, 16, 12, 12 };
+  static const uint8 kCap[] = { 0, 72, 28, 28, 16, 32, 16, 12, 12, 34 };
   static uint8 run[kWRows][kWCols];
   FindStumps();
+  FindFronts();
+  FindCarvings();
+  // the dark between the trees at the way into the woods
+  for (int y = 1; y < kWRows; y++)
+    for (int x = 0; x < kWCols; x++)
+      if (g_wmap[y][x] != 0xffff && (g_wmap[y][x] & 0x1ff) == 0xfe && (g_wmap[y - 1][x] & 0x1ff) == 0x0b) g_wkind[y][x] = kWorldTree;
   // slabs have a rim drawn with other tiles
   for (int pass = 0; pass < 3; pass++) {
     for (int y = 1; y < kWRows - 1; y++) {
@@ -122,7 +223,7 @@ static void FindThings(void) {
     int foot = 0, kind = 0;
     for (int y = kWRows - 1; y >= 0; y--) {
       int k = g_wkind[y][x];
-      if (k != kind) kind = k, foot = y + 1;
+      if (k != kind || (k && y < kWRows - 1 && IsCrateTop(x, y + 1))) kind = k, foot = y + 1;
       // bushes and such come one by one, two tiles each
       run[y][x] = 0;
       if (k) for (int i = y; i < foot; i++) run[i][x] = foot - y;
@@ -183,6 +284,145 @@ static void JoinThings(void) {
         g_wjoined[g_wfoot[y][x]][x] = true;
 }
 
+// Row and column of a tile within a treetop of 5 x 6 tiles, or false.
+static bool TreetopTile(uint16 e, int *row, int *col) {
+  int t = e & 0x1ff, c = t & 15, r = t >> 4;
+  if (t >= 0x40) return false;
+  if (r == 0 && c >= 3) r = 4, c -= 3;
+  if (c > 2) return false;
+  *row = r, *col = e & 0x4000 ? 5 - c : c;
+  return true;
+}
+
+// How many tiles there are of the treetop with its corner at (cx, cy), from one row to another.
+static int TreetopAt(int cx, int cy, int from, int to) {
+  int n = 0, r, c;
+  for (int i = from * 6; i < to * 6; i++) {
+    int x = cx + i % 6, y = cy + i / 6;
+    if (x < 0 || y < 0 || x >= kWCols || y >= kWRows || g_wmap[y][x] == 0xffff) continue;
+    n += TreetopTile(g_wmap[y][x], &r, &c) && r == i / 6 && c == i % 6;
+  }
+  return n;
+}
+
+static void PutOver(int x, int y, int tile, bool flip, const WorldArea *a, uint16 bits) {
+  int n = g_wnover[y][x];
+  int row, col;
+  if (TreetopTile(tile, &row, &col) || (tile >= 0x13 && tile <= 0x15)) n = 0;  // nothing of what is below can be seen
+  if (n == kMaxOver) return;
+  if (g_wkind[y][x] != kWorldTree) g_wbare[y][x] = !g_wkind[y][x], g_wkind[y][x] = kWorldTree;
+  int x0 = a->org_x / 8, y0 = a->org_y / 8, x1 = x0 + a->tiles - 1, y1 = y0 + a->tiles - 1;
+  g_wover[y][x][n] = (Over){ tile | bits | (flip ? 0x4000 : 0), IntMin(IntMax(g_wx + x, x0), x1), IntMin(IntMax(g_wy + y, y0), y1) };
+  g_wnover[y][x] = n + 1;
+}
+
+// The trees at the edge of an area don't go on in the next one: each area is
+// drawn for itself. Every treetop with a part missing gets it back, and as in the
+// drawings those further down are before those further up.
+static void MendTreetops(void) {
+  enum { kPad = 8, kRowsAll = 11 };
+  static uint8 seen[kWRows + kPad * 2][kWCols + kPad * 2];  // 1: here is the corner of a treetop
+  static const uint8 *attr;
+  attr = GetMap8toTileAttr();
+  memset(g_wnover, 0, sizeof(g_wnover));
+  memset(g_wbare, 0, sizeof(g_wbare));
+  memset(seen, 0, sizeof(seen));
+  // the first row of an area can be joined to trees that aren't there
+  for (int y = 1; y < kWRows; y++) {
+    if ((g_wy + y) & 63) continue;
+    for (int x = 0; x < kWCols; x++) {
+      int t = g_wmap[y][x] & 0x1ff, up = g_wmap[y - 1][x] & 0x1ff;
+      if (g_wmap[y][x] != 0xffff && t >= 0x13 && t <= 0x15 && (up >= 0x40 || g_wkind[y - 1][x] != kWorldTree))
+        g_wmap[y][x] += 0x3c - 0x13;
+    }
+  }
+  // the outline of a treetop before a cliff: the cliff in its corner isn't part of the tree
+  for (int y = 0; y < kWRows; y++) {
+    for (int x = 0; x < kWCols; x++) {
+      int t = g_wmap[y][x] & 0x1ff;
+      if (g_wmap[y][x] != 0xffff && (t == 0x16 || t == 0x33 || t == 0x34 || t == 0x38))
+        g_wmap[y][x] += t == 0x34 ? 0x3d - 0x34 : t == 0x38 ? 0x0e - 0x38 : 0x3c - t;
+    }
+  }
+  for (int y = 0; y < kWRows; y++) {
+    for (int x = 0; x < kWCols; x++) {
+      int r, c;
+      // only those close to a border can touch one that is cut
+      int bx = (g_wx + x) & 63, by = (g_wy + y) & 63;
+      if (bx > 14 && bx < 49 && by > 20 && by < 43) continue;
+      if (g_wmap[y][x] != 0xffff && TreetopTile(g_wmap[y][x], &r, &c)) seen[y - r + kPad][x - c + kPad] = 1;
+    }
+  }
+  // two halves that almost fit are one tree, not two: the lower one stays
+  for (int cy = -kPad; cy < kWRows; cy++) {
+    for (int cx = -kPad; cx < kWCols; cx++) {
+      if (!seen[cy + kPad][cx + kPad]) continue;
+      for (int i = 0; i < 10; i++) {
+        int x = cx + kPad + (i < 5 ? i - 2 : i - 7), y = cy + kPad + (i >= 5);
+        if ((i == 2) || x < 0 || x >= kWCols + kPad * 2 || y >= kWRows + kPad * 2 || !seen[y][x]) continue;
+        int border = ((g_wy + cy) >> 6) != ((g_wy + cy + 4) >> 6) ? ((g_wy + cy + 4) & ~63) - g_wy - cy : 0;
+        // of those side by side, the one that has more of itself below the border
+        if (i >= 5 || TreetopAt(cx, cy, border, 5) < TreetopAt(x - kPad, cy, border, 5) ||
+            (TreetopAt(cx, cy, border, 5) == TreetopAt(x - kPad, cy, border, 5) && i > 2)) {
+          seen[cy + kPad][cx + kPad] = 0;
+          if (i < 5) seen[y][x] = 2;
+          break;
+        }
+      }
+    }
+  }
+  for (int cy = -kPad; cy < kWRows; cy++) {
+    for (int cx = -kPad; cx < kWCols; cx++) {
+      if (!seen[cy + kPad][cx + kPad]) continue;
+      const WorldArea *own = NULL;
+      uint16 bits = 0;
+      int there = 0, inside = 0, open = 0, r, c;
+      for (int i = 0; i < 30; i++) {
+        int x = cx + i % 6, y = cy + i / 6;
+        if (x < 0 || y < 0 || x >= kWCols || y >= kWRows) continue;
+        inside++;
+        if (g_wmap[y][x] == 0xffff || !TreetopTile(g_wmap[y][x], &r, &c) || r != i / 6 || c != i % 6) continue;
+        there++, bits = g_wmap[y][x] & 0x1c00;
+        own = World_AreaAt((g_wx + x) * 8, (g_wy + y) * 8);
+      }
+      if (!own) continue;
+      for (int i = 0; i < 30; i++) {
+        int x = cx + i % 6, y = cy + i / 6;
+        if (x < 0 || y < 0 || x >= kWCols || y >= kWRows || g_wmap[y][x] == 0xffff) continue;
+        // (nobody gets to the top of the hills by the desert)
+        open += !g_wkind[y][x] && !attr[g_wmap[y][x] & 0x1ff] && (g_wmap[y][x] & 0x1ff) != 0xba;
+      }
+      if (open) continue;  // somebody could be there
+      bool cut = there < inside, left = cx >= 6 - kPad && seen[cy + kPad][cx + kPad - 6];
+      bool right = cx + 6 < kWCols && seen[cy + kPad][cx + kPad + 6];
+      // from the outline above it to the roots
+      for (int i = 0; i < 8 * (kRowsAll - 2); i++) {
+        static const uint8 kTile[9][4] = {  // by row: beyond the side, and three from there to the middle
+          { 0, 0x3c, 0x3d, 0x3e }, { 0x0e, 0x00, 0x01, 0x02 }, { 0x0f, 0x10, 0x11, 0x12 }, { 0x1f, 0x20, 0x21, 0x22 },
+          { 0x2f, 0x30, 0x31, 0x32 }, { 0x3f, 0x03, 0x04, 0x05 }, { 0x1d, 0x08, 0x09, 0x0a }, { 0x1e, 0x18, 0x19, 0x1a }, { 0, 0x28, 0x29, 0x2a } };
+        int row = i / 8 - 1, col = i % 8 - 1, x = cx + col, y = cy + row;
+        if (x < 0 || y < 0 || x >= kWCols || y >= kWRows || g_wmap[y][x] == 0xffff) continue;
+        bool flip = col > 2, side = col < 0 || col > 5, body = row >= 0 && row < 5 && !side;
+        int tile = kTile[row + 1][side ? 0 : flip ? 6 - col : col + 1], t = g_wmap[y][x] & 0x1ff;
+        if ((side && !tile) || (col < 0 && left) || (col > 5 && right)) continue;
+        // it took the place of another one: so does its outline, on the trees behind
+        if (row < 0 && !side && seen[cy + kPad][cx + kPad] == 2 && t >= 0x13 && t <= 0x15) tile += 0x13 - 0x3c;
+        bool mouth = t == 0x25 || t == 0x26 || t == 0x27 || t == 0x0b || t == 0x1b || t == 0x2b || t == 0x36 || t == 0x37 || t == 0x06;
+        if (mouth) continue;  // of a way through the trees
+        if (World_AreaAt((g_wx + x) * 8, (g_wy + y) * 8) == own) {
+          // here the drawing is right, unless another one came over it
+          if (!g_wnover[y][x] || row > 5) continue;
+          if (body && (!TreetopTile(g_wmap[y][x], &r, &c) || r != row || c != col)) continue;
+        } else if (!body) {
+          if (!attr[t] && !g_wkind[y][x] && t != 0xba) continue;
+          if ((!cut || row > 5) && (g_wkind[y][x] == kWorldTree)) continue;
+        }
+        PutOver(x, y, tile, flip, own, bits);
+      }
+    }
+  }
+}
+
 // Height of the ground at the left or right end of a column that stands on row |foot|.
 // Neighbors have to agree, or the ground shows between them.
 static float BaseAt(int x, int side, int foot) {
@@ -204,14 +444,82 @@ static float HouseAt(int cx, int cy, int foot) {
   return n ? sum / n : 0;
 }
 
+static WorldSeam g_wseam[8];  // those in the piece
+static int g_wnseam;
+
+// A river that touches a cliff of the next area with no bank in between gets one like that on its other side.
+static void MendBanks(void) {
+  for (int x = -g_wx & 63; x < kWCols; x += 64) {
+    bool bank = false;  // on the row above
+    for (int y = 0; x >= 6 && y < kWRows - 1; y++) {
+      uint16 *e = &g_wmap[y][x], below = g_wmap[y + 1][x];
+      int t = e[0] & 0x41ff;
+      bool open = (e[-1] & 0x1ff) == 0x1fe && (e[-2] & 0x1ff) == 0x1fe;
+      if (bank && open && (below & 0x41ff) == 0x41c2) {  // and from here on along the one that is there
+        e[-1] = below, e[-2] = below + 0x10;
+      } else if (bank && open && t == 0x41c2) {
+        e[-1] = e[0] + 0x10, e[-2] = e[0] + 0x11;
+      } else if (bank && t == 0x41d2) {
+        e[-1] = e[0] + 1, bank = false;
+      } else if (open && (bank ? t >= 0x4040 && t < 0x4080 : t == 0x4064 || t == 0x4065 || t == 0x4074 || t == 0x4075) &&
+                 (e[-5] & 0x41ff) == 0x1f2 && (e[-4] & 0x41ff) == 0x1c1) {
+        // where the river gets narrow all at once there is one across, too
+        if (!bank && y >= 3 && !((g_wy + y) & 63) && (e[-kWCols] & 0x1ff) == 0x1fe)
+          for (int i = 0; i < 4 && x + i < kWCols; i++)
+            for (int k = 0; k < 3; k++)
+              e[i - (k + 1) * kWCols] = (uint16[]){ 0x9e0, 0x1dc0, 0x1dd0 }[k] | (i & 1) << 14;
+        e[-1] = e[-5] ^ 0x4000, e[-2] = e[-4] ^ 0x4000, bank = true;
+      } else {
+        bank = false;
+      }
+    }
+  }
+}
+
+static void FindSeams(void) {
+  int n;
+  const WorldSeam *s = World_Seams(&n);
+  g_wnseam = 0;
+  for (; n > 0 && g_wnseam < countof(g_wseam); n--, s++) {
+    int x0 = s->across ? s->from : s->line, x1 = s->across ? s->to : s->line;
+    int y0 = s->across ? s->line : s->from, y1 = s->across ? s->line : s->to;
+    if (x1 > g_wx - 8 && x0 < g_wx + kWCols + 8 && y1 > g_wy - 8 && y0 < g_wy + kWRows + 8) g_wseam[g_wnseam++] = *s;
+  }
+}
+
+// Height at the edge of a tile beside a line between two areas, from this side only.
+static float SideHeight(bool across, int tile, float at) {
+  int k = (int)floorf(at - 0.5f), over = across ? kWorldTiles : 1, along = across ? 1 : kWorldTiles;
+  float f = at - 0.5f - k;
+  k = IntMax(IntMin(k, kWorldTiles - 2), 0);
+  return g_heights[tile * over + k * along] * (1 - f) + g_heights[tile * over + (k + 1) * along] * f;
+}
+
+// Where two areas don't draw a river or a cliff in the same place, each bends half the way to the other.
+static float BendCorner(int x, int y, int cx, int cy, float *px, float *py, float h) {
+  for (int i = 0; i < g_wnseam; i++) {
+    const WorldSeam *s = &g_wseam[i];
+    int c = s->across ? cy : cx, k = s->across ? cx : cy, own = s->across ? y : x;
+    bool after = own >= s->line;
+    float far = abs(c - s->line) / (4.0f + 2 * abs(s->shift)), out = IntMax(IntMax(s->from - k, k - s->to), 0) / (2.0f + 2 * abs(s->shift));
+    if (far >= 1 || out >= 1 || k >> 6 != s->from >> 6) continue;
+    float power = (1 - far) * (1 - far) * (1 + 2 * far) * (1 - out);
+    *(s->across ? px : py) += s->shift * (after ? -4 : 4) * power;
+    if (c == s->line)
+      h = (SideHeight(s->across, after ? c : c - 1, k) + SideHeight(s->across, after ? c - 1 : c, k + s->shift * (after ? -power : power))) * 0.5f;
+  }
+  return h;
+}
+
 static void EmitGround(int x, int y) {
   float p[4][3];
   static const uint8 kCorner[4][2] = { {0, 0}, {1, 0}, {1, 1}, {0, 1} };
   float u = x * 8, v = (y + kWRows) * 8;
   for (int i = 0; i < 4; i++) {
     int tx = g_wx + x + kCorner[i][0], ty = g_wy + y + kCorner[i][1];
-    float h = CornerHeight(tx, ty);
-    p[i][0] = tx * 8, p[i][1] = h * kHeightScale, p[i][2] = (ty * 8 + h) * kDepthScale;
+    float h = CornerHeight(tx, ty), px = tx * 8, py = ty * 8;
+    if (g_wnseam) h = BendCorner(g_wx + x, g_wy + y, tx, ty, &px, &py, h);
+    p[i][0] = px, p[i][1] = h * kHeightScale, p[i][2] = (py + h) * kDepthScale;
   }
   // folded along the flatter diagonal, so that slanted edges come out straight
   int r = fabsf(p[1][1] - p[3][1]) < fabsf(p[0][1] - p[2][1]);
@@ -337,7 +645,32 @@ static void EmitBoulder(int x, int y, int tile) {
   }
 }
 
+// A rib cage, six tiles across and open below: an arch over the way.
+static void EmitRibs(int x, int y) {
+  enum { kParts = 2 };
+  int t = g_wmap[y][x] & 0x1ff;
+  int col = t == 0x150 || t == 0x160 || t == 0x100 ? 0 : t == 0x13f || t == 0x10e || t == 0x11e ? 1 : 2;
+  if (g_wmap[y][x] & 0x4000) col = 5 - col;
+  float x0 = (g_wx + x) * 8, mid = x0 - col * 8 + 24;
+  for (int i = 0; i < kParts; i++) {
+    float p[4][3], uv[4][2], up[4];
+    for (int k = 0; k < 4; k++) {
+      float cx = (i + (k == 1 || k == 2)) * 8.0f / kParts, wy = (g_wy + y + (k >= 2)) * 8, a = (x0 + cx - mid) / 24;
+      float round = 1 - powf(fabsf(a), 2.5f);
+      float h = fmaxf(WorldHeight(mid, wy) + g_wcap[y][x] * round, WorldHeight(x0 + cx, wy));
+      p[k][0] = x0 + cx, p[k][1] = h * kHeightScale, p[k][2] = (wy + h) * kDepthScale;
+      uv[k][0] = x * 8 + fminf(fmaxf(cx, 0.04f), 7.96f), uv[k][1] = y * 8 + (k >= 2 ? 7.96f : 0.04f);
+      up[k] = 2.35f + 0.6f * round;
+    }
+    Quad(p, uv, up);
+  }
+}
+
 static void EmitThing(int x, int y) {
+  if (g_wkind[y][x] == kWorldRibs) {
+    EmitRibs(x, y);
+    return;
+  }
   int boulder = BoulderTile(x, y);
   if (boulder >= 0) {
     EmitBoulder(x, y, boulder);
@@ -367,6 +700,8 @@ static void EmitThing(int x, int y) {
   if (kind != kWorldHouse && kind != kWorldBlock && kind != kWorldSlab) return;
   if (back < 0.5f) return;
   if (kind == kWorldBlock && g_wcap[y][x] != 28) return;  // narrow: a statue
+  const WorldArea *area = World_AreaAt((g_wx + x) * 8, (g_wy + y) * 8);
+  if (area && area->area == 0x30 && (g_wmap[y][x] & 0x1ff) >= 0x100) return;  // the stone faces are round
   for (int i = 0; i < 2; i++) {
     int nx = i ? x + 1 : x - 1;
     if (nx < 0 || nx >= kWCols || g_wkind[y][nx]) continue;
@@ -420,9 +755,20 @@ static void PaintWorld(const uint8 lut[3][32]) {
       // the ground around the thing isn't part of it
       uint8 ground[3];
       memcpy(ground, under + 3 * kStride + 12, 3);
+      if (g_wcliff[y][x]) World_DrawTile(under, kStride, g_wx + x, g_wy + y, g_wcliff[y][x], lut);
       for (int i = 0; i < 64; i++) {
         uint8 *d = px + (i >> 3) * kStride + (i & 7) * 4;
         if (d[3] == 254 || !memcmp(d, ground, 3)) memcpy(d, ground, 3), d[3] = 1;
+      }
+      if (g_wkind[y][x] == kWorldRibs) {
+        // all but the bones is the ground in their shadow
+        for (int i = 0; i < 64; i++) {
+          uint8 *d = px + (i >> 3) * kStride + (i & 7) * 4, *u = d + kWRows * 8 * kStride;
+          bool open = d[3] == 1 || (d[1] > d[2] * 5 / 4 && d[0] + d[1] > 130);
+          if (open && d[3] != 1) memcpy(u, d, 3);
+          if (open) d[3] = 0;
+        }
+        continue;
       }
       if (g_wkind[y][x] != kWorldStump) continue;
       // nor is the shadow around the roots, the only green there is
@@ -433,6 +779,26 @@ static void PaintWorld(const uint8 lut[3][32]) {
         uint8 *d = px + (i >> 3) * kStride + (i & 7) * 4;
         if (d[3] == 1 || raw[i * 4 + 1] <= raw[i * 4]) continue;
         memcpy(d + kWRows * 8 * kStride, d, 3), d[3] = 1;
+      }
+    }
+  }
+  for (int y = 0; y < kWRows; y++) {
+    for (int x = 0; x < kWCols; x++) {
+      if (!g_wnover[y][x]) continue;
+      uint8 *px = g_world_px + y * 8 * kStride + x * 32, *under = px + kWRows * 8 * kStride;
+      uint8 top[8 * 32], ground[8 * 32];
+      if (g_wbare[y][x]) {
+        World_DrawTile(under, kStride, g_wx + x, g_wy + y, g_wmap[y][x], lut);
+        for (int i = 0; i < 64; i++) px[(i >> 3) * kStride + (i & 7) * 4 + 3] = 0;
+      }
+      for (int k = 0; k < g_wnover[y][x]; k++) {
+        const Over *o = &g_wover[y][x][k];
+        World_DrawTile(top, 32, o->x, o->y, o->tile, lut);
+        World_DrawTile(ground, 32, o->x, o->y, 0x3c | (o->tile & 0x1c00), lut);  // its corner is ground
+        for (int i = 0; i < 64; i++) {
+          uint8 *d = px + (i >> 3) * kStride + (i & 7) * 4;
+          if (memcmp(top + i * 4, ground, 3)) memcpy(d, top + i * 4, 3), d[3] = 255;
+        }
       }
     }
   }
@@ -579,25 +945,37 @@ static void CaptureWorld(int width, int height, uint32 render_flags, bool was_wo
   uint32 sum = wx * 1009 + wy * 9176 + (uint32)(uintptr_t)g_heights;
   bool moved = restart || wx != g_wx || wy != g_wy;
   g_wx = wx, g_wy = wy;
+  // as the game has them: what is mended below has to last until something changes
+  static uint16 map[kWRows][kWCols];
+  static uint8 kind[kWRows][kWCols];
   for (int j = 0; j < kWRows; j++) {
     for (int i = 0; i < kWCols; i++) {
       int head = 0;
       uint16 e = World_Tile(wx + i, wy + j, &head);
       sum = (sum ^ e) * 16777619u;
-      g_wmap[j][i] = e;
-      g_wkind[j][i] = e == 0xffff ? 0 : World_ObjectKind(e, head);
+      map[j][i] = e;
+      kind[j][i] = e == 0xffff ? 0 : World_ObjectKind(e, head);
     }
   }
   bool changed = moved || sum != last_sum;
   last_sum = sum;
   if (changed) {
+    memcpy(g_wmap, map, sizeof(map));
+    memcpy(g_wkind, kind, sizeof(kind));
+    MendTreetops();
+    MendBanks();
     FindThings();
+    FindSeams();
     JoinTrees();
     LevelHouses();
     JoinThings();
     for (int j = 0; j < kWRows; j++)
       for (int i = 0; i < kWCols; i++)
-        if (g_wkind[j][i]) g_wfill[j][i] = FindFill(i, j);
+        if (g_wkind[j][i]) g_wfill[j][i] = g_wkind[j][i] == kWorldRibs ? 0x1d3c : FindFill(i, j), g_wcliff[j][i] = FindCliff(i, j);
+    // the outline beside a treetop, as above: here with the foot of the cliff
+    for (int j = 0; j < kWRows; j++)
+      for (int i = 0; i < kWCols; i++)
+        if (g_wkind[j][i] && (g_wmap[j][i] & 0x1ff) == 0x2e && (g_wcliff[j][i] || !IsBesideRock(i, j))) g_wmap[j][i] += 0x0e - 0x2e;
     g_nvtx = 0;
     for (int j = 0; j < kWRows; j++)
       for (int i = 0; i < kWCols; i++)
