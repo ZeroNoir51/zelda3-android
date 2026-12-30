@@ -35,6 +35,8 @@ enum {
 static const float kWallHeight = 50.0f;
 static const float kWallLean = 0.22f;   // how much of the drawn slant is kept
 static const float kCapWidth = 7.0f;    // thickness of the walls seen from above
+static const float kTrimWidth = 8.0f;   // the same in dungeons, where it is a molding
+static const float kBehind = 43.0f;     // how far back the top of a block starts, to hide nothing of the floor behind it
 static const float kLedge = 20.0f;      // from a sunken floor to the one around it
 static const float kSlab = 14.0f;       // height of the cut below the floor
 static float kPitch = 0.86f;            // camera angle below the horizon, radians
@@ -190,13 +192,13 @@ static bool ShouldDraw(void) {
   // the last fight rebuilds its room while it lasts
   if (dungeon_room_index == 0)
     return false;
-  // of the dungeons only the castle with its sewers and its tower, the Eastern and the Desert Palace
-  // and the Tower of Hera for now; the rest is flat,
+  // of the dungeons only the castle with its sewers and its tower, the Eastern and the Desert Palace,
+  // the Tower of Hera and the Palace of Darkness for now; the rest is flat,
   // and so does anything with a layer on top. Module 15 is the way out
   // and 17 the way in by falling.
   uint8 palace = cur_palace_index_x2;
   return Room3D_IsOn() && (mod == 7 || mod == 15 || mod == 17 || IsVictory() || (IsDying() && g_effects)) && player_is_indoors &&
-         (palace == 0xff || palace <= 8 || palace == 20) && !ppu->forcedBlank && ppu->mode == 1 &&
+         (palace == 0xff || palace <= 8 || palace == 12 || palace == 20) && !ppu->forcedBlank && ppu->mode == 1 &&
          (!(ppu->screenEnabled[0] & 1) || HasBars());
 }
 
@@ -238,6 +240,8 @@ static void TraceHook(int kind, bool done) {
   }
 }
 
+static uint8 g_early_attr[0x2000];  // of both layers, as they are when the game is done with the room
+
 static void TraceRoom(int room) {
   g_num_objs = 0;
   memset(g_owner, 0, sizeof(g_owner));
@@ -246,6 +250,8 @@ static void TraceRoom(int room) {
   g_room_draw_hook = &TraceHook;
   Dungeon_LoadRoom();
   g_room_draw_hook = NULL;
+  Dungeon_LoadAttributeTable();
+  memcpy(g_early_attr, dung_bg2_attr_table, sizeof(g_early_attr));
   memcpy(g_ram, g_ram_backup, sizeof(g_ram_backup));
 }
 
@@ -728,6 +734,13 @@ static void FindGround(void) {
       float lo = 1000, hi = 1000, cx, cz;
       bool ledge = CellAt(x, z) == kCellLedge || CellAt(x - 1, z) == kCellLedge ||
                    CellAt(x, z - 1) == kCellLedge || CellAt(x - 1, z - 1) == kCellLedge;
+      // a hatch with steps in the floor next to a wall leads to no higher floor of this room
+      bool hatch = ledge, upper = false;
+      for (int i = 0; i < 4 && hatch; i++)
+        if (CellAt(x - (i & 1), z - (i >> 1)) == kCellLedge) hatch = IsStairs(x - (i & 1), z - (i >> 1));
+      for (int j = z - 6; j < z + 6 && hatch; j++)
+        for (int i = x - 6; i < x + 6 && hatch; i++)
+          hatch = CellAt(i, j) != kCellLedge || IsStairs(i, j);
       // along a diagonal the steps of the tiles count both ways
       bool diagonal = false;
       for (int j = z - 3; j < z + 3 && !diagonal; j++)
@@ -738,6 +751,7 @@ static void FindGround(void) {
           float d = ToCell(x * 8, z * 8, i, j, &cx, &cz);
           if (diagonal) d = fabsf(x * 8 - cx) + fabsf(z * 8 - cz);
           if (g_cell[j][i] == kCellFloor) {
+            upper |= g_level[j][i] == 2;
             if (g_level[j][i] == 2) hi = ledge && g_bridge[j][i] ? hi : fminf(hi, d);
             else lo = fminf(lo, d);
           } else if (g_cell[j][i] == kCellWall) {
@@ -749,6 +763,7 @@ static void FindGround(void) {
         }
       }
       if (lo == 0 || lo == 1000) g_ground[z][x] = lo == 0 || !ledge ? (lo == 1000 && hi == 0 ? kLedge : 0) : kLedge;
+      else if (hatch && !upper) g_ground[z][x] = 0;
       else if (ledge) g_ground[z][x] = kLedge * lo / (lo + hi);
       else g_ground[z][x] = hi == 0 ? kLedge : 0;
     }
@@ -764,6 +779,8 @@ static float GroundAt(float x, float z) {
          (g_ground[j + 1][i] * (1 - x) + g_ground[j + 1][i + 1] * x) * z;
 }
 
+static uint8 g_scrap[kTiles][kTiles];       // a few loose tiles of floor beyond the walls
+
 // The point of the floor closest to one on a wall. On the outside of a corner
 // two are equally close; then the answer is the corner itself, and it returns 2.
 // 3: the closest floor ends in a diagonal.
@@ -777,6 +794,7 @@ static int NearestFloor(float x, float z, float c[2]) {
       int kind = 1;
       int cell = CellAt(i, j);
       if (IsOpen(i, j)) {
+        if (g_scrap[j][i]) continue;
         ToCell(x, z, i, j, &cx, &cz);
       } else if (cell == kCellWall && IsSlopeAttr(g_attr[j][i])) {
         // half of the tile is floor
@@ -801,6 +819,9 @@ static int NearestFloor(float x, float z, float c[2]) {
   return found;
 }
 
+// The passage below the castle counts as no dungeon for the game.
+static bool HasBlocks(void) { return (cur_palace_index_x2 != 0xff || dungeon_room_index == 0x55) && !g_open_sky; }
+
 // Along a wall that runs diagonally half of the outer tiles is blank. Tells
 // which corner of the tile that is, clockwise from the top left one, or -1.
 static int BlankCorner(int tx, int tz) {
@@ -819,12 +840,22 @@ static int BlankCorner(int tx, int tz) {
   return n ? (w ? 0 : 1) : (w ? 3 : 2);
 }
 
+// A wall that reaches the end of the map goes on beyond it, it does not turn there.
+static bool IsBeyond(int tx, int tz) {
+  int x = IntMin(IntMax(tx, 0), g_tw - 1), z = IntMin(IntMax(tz, 0), g_th - 1);
+  if ((x == tx) == (z == tz) || !HasBlocks()) return false;
+  if (CellAt(x, z) != kCellWall) return CellAt(x, z) != kCellVoid;
+  for (int i = -3; i <= 3; i++)
+    if (IsOpen(x + (x == tx ? i : 0), z + (x == tx ? 0 : i))) return true;
+  return false;
+}
+
 static float VoidDistance(float x, float z) {
   float best = 24, cx, cz;
   int tx = (int)(x / 8), tz = (int)(z / 8);
   for (int j = tz - 4; j <= tz + 4; j++)
     for (int i = tx - 4; i <= tx + 4; i++)
-      if (CellAt(i, j) == kCellVoid) {
+      if (CellAt(i, j) == kCellVoid && !IsBeyond(i, j)) {
         best = fminf(best, ToCell(x, z, i, j, &cx, &cz));
       } else {
         int k = BlankCorner(i, j);
@@ -842,6 +873,239 @@ typedef struct Fold {
 } Fold;
 static Fold g_fold[kTiles + 1][kTiles + 1];
 
+// In dungeons what is between two floors, or beyond one, is a solid block: it has a wall all around,
+// a molding along its upper edge, and a flat dark top.
+typedef struct Block { float height, behind; bool closed; } Block;
+static Block g_blocks[64];
+static uint8 g_block[kTiles][kTiles];       // which one this tile belongs to, or 0
+static uint8 g_block_z[kTiles][kTiles];     // the row where it starts in this column
+static int g_num_blocks;
+
+static bool IsMass(int tx, int tz) {
+  int c = CellAt(tx, tz);
+  return c == kCellVoid || c == kCellWall || g_scrap[tz][tx];
+}
+static int BlockAt(int tx, int tz) { return tx < 0 || tz < 0 || tx >= g_tw || tz >= g_th ? 0 : g_block[tz][tx]; }
+
+static uint8 g_outer[kTiles][kTiles];       // filler around the room, covered as well so that nobody is seen out there
+static uint8 g_way[kTiles][kTiles];         // a way out through a wall that faces away from the camera
+
+// Whether the wall here is on the side of the floor that is nearest to the camera.
+static bool FacesAway(int tx, int tz) {
+  float x = tx * 8 + 4, z = tz * 8 + 4, c[2];
+  // also the last tile of a side wall, where it turns towards the camera
+  return CellAt(tx, tz) == kCellWall && ((NearestFloor(x, z, c) && z > c[1]) || BlankCorner(tx, tz) >= 2);
+}
+
+static void FindWaysOut(void) {
+  memset(g_way, 0, sizeof(g_way));
+  for (int z = 0; z < g_th; z++) {
+    for (int x = 1; x < g_tw - 1; x++) {
+      const RoomObj *o = OwnerOf(x, z);
+      if ((g_attr[z][x] & 0xf0) != 0x80 || !(g_lower[z][x] || (o && (o->kind & 0xf00) == kRoomObjDoor)) || !FacesAway(x, z))
+        continue;
+      // shut: the leaf is further in and only the outermost part still counts as a way through
+      int j = z;
+      while (CellAt(x, j) == kCellWall && (g_attr[j][x] & 0xf0) != 0xf0) j--;
+      // or a face carved into the wall is in between
+      const RoomObj *above = z ? OwnerOf(x, z - 1) : NULL;
+      if (CellAt(x, j) == kCellWall || (above && above->kind == 0x3b && g_attr[z][x] != 0x8e))
+        continue;
+      for (int i = x - 1; i <= x + 1; i++)
+        if (g_cell[z][i] == kCellWall) g_way[z][i] = 1;
+    }
+  }
+}
+
+static void FindBlocks(void) {
+  static uint16 stack[kTiles * kTiles];
+  static uint8 end[kTiles][kTiles];
+  memset(g_block, 0, sizeof(g_block));
+  g_num_blocks = 0;
+  memset(g_scrap, 0, sizeof(g_scrap));
+  memset(g_outer, 0, sizeof(g_outer));
+  if (!HasBlocks()) return;
+  static const int8 kDirs[4][2] = { {1, 0}, {-1, 0}, {0, 1}, {0, -1} };
+  enum { kNew = 255, kSide = 254, kScrap = 12 };
+  memset(end, 0, sizeof(end));
+  for (int s = 0; s < g_tw * g_th; s++) {
+    if (IsMass(s % g_tw, s / g_tw) || end[s / g_tw][s % g_tw]) continue;
+    int n = 0;
+    stack[n++] = s, end[s / g_tw][s % g_tw] = 1;
+    for (int i = 0; i < n; i++) {
+      for (int k = 0; k < 4; k++) {
+        int u = stack[i] % g_tw + kDirs[k][0], v = stack[i] / g_tw + kDirs[k][1];
+        if (!IsMass(u, v) && !end[v][u]) end[v][u] = 1, stack[n++] = v * g_tw + u;
+      }
+    }
+    for (int i = 0; i < n && n < kScrap; i++) g_scrap[stack[i] / g_tw][stack[i] % g_tw] = 1;
+  }
+  // leftovers of the drawing in the middle of the filler, no part of any wall
+  memset(end, 0, sizeof(end));
+  for (int s = 0; s < g_tw * g_th; s++) {
+    if (CellAt(s % g_tw, s / g_tw) != kCellWall || end[s / g_tw][s % g_tw]) continue;
+    int n = 0;
+    bool loose = true;
+    stack[n++] = s, end[s / g_tw][s % g_tw] = 1;
+    for (int i = 0; i < n; i++) {
+      for (int k = 0; k < 4; k++) {
+        int u = stack[i] % g_tw + kDirs[k][0], v = stack[i] / g_tw + kDirs[k][1];
+        loose &= IsMass(u, v);
+        if (CellAt(u, v) == kCellWall && !end[v][u]) end[v][u] = 1, stack[n++] = v * g_tw + u;
+      }
+    }
+    for (int i = 0; i < n && loose; i++) g_cell[stack[i] / g_tw][stack[i] % g_tw] = kCellVoid;
+  }
+  for (int x = 0; x < g_tw; x++) {
+    for (int z = 1; z < g_th; z++) {
+      if (!IsMass(x, z) || IsMass(x, z - 1)) continue;
+      int e = z, empty = 0, way = 0;
+      for (; e < g_th && IsMass(x, e); e++) empty += g_cell[e][x] == kCellVoid, way += g_way[e][x];
+      if (e == g_th) empty = 1;
+      // open from the floor to the outside
+      for (int j = z; j < e && way; j++)
+        if (g_cell[j][x] == kCellWall ? FacesAway(x, j) : g_cell[j][x] == kCellVoid && g_way[j - 1][x]) g_way[j][x] = 1;
+      if (!way)
+        for (int j = z; j < e; j++) g_block[j][x] = empty ? kNew : kSide, g_block_z[j][x] = z, end[j][x] = e;
+      z = e;
+    }
+  }
+  // columns with nothing but wall are its sides, or else two walls back to back
+  for (bool more = true; more;) {
+    more = false;
+    for (int z = 0; z < g_th; z++)
+      for (int x = 0; x < g_tw; x++)
+        if (g_block[z][x] == kSide && (BlockAt(x - 1, z) == kNew || BlockAt(x + 1, z) == kNew))
+          for (int j = g_block_z[z][x]; j < end[z][x]; j++) g_block[j][x] = kNew, more = true;
+  }
+  for (int i = 0; i < g_tw * g_th; i++)
+    if (g_block[i / g_tw][i % g_tw] == kSide) g_block[i / g_tw][i % g_tw] = 0;
+  // around the corners of the floors
+  for (int k = 0; k < 6; k++) {
+    int step = k & 1 ? 1 : -1;
+    for (int z = 0; z < g_th; z++) {
+      for (int i = 0; i < g_tw; i++) {
+        int x = step > 0 ? i : g_tw - 1 - i;  // one tile at a time
+        if (g_block[z][x] || g_way[z][x] || !IsMass(x, z) || BlockAt(x + step, z) != kNew) continue;
+        g_block[z][x] = kNew, g_block_z[z][x] = g_block_z[z][x + step], end[z][x] = end[z][x + step];
+      }
+    }
+  }
+  for (int s = 0; s < g_tw * g_th; s++) {
+    if (g_block[s / g_tw][s % g_tw] != kNew) continue;
+    int n = 0, id = IntMin(g_num_blocks + 1, countof(g_blocks) - 1);
+    g_num_blocks = id;
+    Block *b = &g_blocks[id];
+    int deep = kTiles;
+    b->height = 0, b->closed = true;
+    stack[n++] = s, g_block[s / g_tw][s % g_tw] = id;
+    for (int i = 0; i < n; i++) {
+      int x = stack[i] % g_tw, z = stack[i] / g_tw;
+      if (g_cell[z][x] == kCellVoid && end[z][x] < g_th) deep = IntMin(deep, end[z][x] - g_block_z[z][x]);
+      for (int k = 0; k < 4; k++) {
+        int u = x + kDirs[k][0], v = z + kDirs[k][1];
+        if (u < 0 || v < 0 || u >= g_tw || v >= g_th) { b->closed = false; continue; }
+        if (g_block[v][u] == kNew) g_block[v][u] = id, stack[n++] = v * g_tw + u;
+        else if (!g_block[v][u] && IsMass(u, v)) b->closed = false;
+      }
+    }
+    b->behind = fminf(kBehind, fmaxf(deep * 8 - kWallBand * kWallLean - kTrimWidth * 2 - 4, 6));
+  }
+  for (int z = 0; z < g_th; z++)
+    for (int x = 0; x < g_tw; x++)
+      g_outer[z][x] = CellAt(x, z) == kCellVoid && !g_block[z][x] && !g_scrap[z][x] && !g_way[z][x];  // not in front of a way out
+}
+
+// Bends the walls around the blocks and lays out their tops.
+static void FoldBlocks(void) {
+  if (!HasBlocks()) return;
+  for (int pass = 0; pass < 2; pass++) {
+    for (int z = 0; z <= g_th; z++) {
+      for (int x = 0; x <= g_tw; x++) {
+        Fold *f = &g_fold[z][x];
+        float px = x * 8, pz = z * 8, c[2] = { px, pz }, limit = 0;
+        int id = 0;
+        bool wall = false;
+        for (int i = 0; i < 4; i++) {
+          int u = x - (i & 1), v = z - (i >> 1), b = BlockAt(u, v);
+          wall |= CellAt(u, v) != kCellVoid;
+          if (!b) continue;
+          id = b;
+          if (z > g_block_z[v][u]) limit = fmaxf(limit, g_block_z[v][u] * 8 + g_blocks[b].behind * (f->ok && wall ? f->rise : 1));
+        }
+        if (!id) continue;
+        Block *b = &g_blocks[id];
+        if (wall && f->ok) {
+          if (pass == 0) {
+            if (f->rise > 0.99f) b->height = fmaxf(b->height, f->p[1]);
+            continue;
+          }
+          NearestFloor(px, pz, c);
+          if (c[1] == pz && c[0] != px) {  // on a side: where that side starts
+            int u = (int)c[0] / 8 - (c[0] > px), v = IntMin(z, g_th - 1);
+            if (BlockAt(u, v)) {
+              int from = g_block_z[v][u];
+              limit = z > from ? from * 8 + b->behind * f->rise : 0;
+              // or where the diagonal before it ends
+              if (limit > 0 && IsSlopeAttr(g_attr[from][u])) limit += kWallBand * kWallLean * f->rise;
+            }
+          }
+          float base = f->p[1] - f->rise * kWallHeight, dx = px - c[0], dz = pz - c[1];
+          // around a corner the ground is that of the floor, not that of its very edge
+          if (dz > 0 && dx != 0 && !b->closed) {
+            float g = GroundAt(c[0] - (dx > 0 ? 8 : -8), c[1] - 8);
+            if (g > base && g < base + 12) f->p[1] += f->rise * (g - base), base = g;
+          }
+          // a few steps in front of a way out do not lower the wall next to it
+          for (int i = -7; i <= 7 && dz > 0 && dx == 0 && !b->closed; i++) {
+            float n[2] = { px + i * 8, pz };
+            if (x + i < 0 || x + i > g_tw || !NearestFloor(px + i * 8, pz, n) || n[1] != c[1] || n[0] != px + i * 8) continue;
+            float g = GroundAt(n[0], n[1]);
+            if (g > base) f->p[1] += f->rise * (g - base), base = g;
+          }
+          if (b->closed) f->p[1] = base + f->rise * (b->height - base);
+          if (dz > 0) {
+            f->p[2] = c[1] + b->behind * (dx != 0 && fabsf(dx) > dz ? dz / fabsf(dx) : 1) * f->rise;
+          } else if (f->p[2] < limit) {
+            f->p[2] = limit;
+            f->out[1] = fmaxf(f->out[1], kTrimWidth);
+          }
+        } else if (pass == 1) {
+          f->p[0] = px, f->p[2] = fmaxf(pz, limit + 6), f->p[1] = b->height;
+        }
+      }
+    }
+  }
+  // the top of one that is open to the outside joins edges at different heights
+  for (int z = 0; z <= g_th; z++) {
+    for (int x = 0; x <= g_tw; x++) {
+      int id = 0;
+      bool empty = true, outer = false;
+      for (int i = 0; i < 4; i++) {
+        int u = x - (i & 1), v = z - (i >> 1);
+        if (BlockAt(u, v)) id = BlockAt(u, v);
+        else if (u >= 0 && v >= 0 && u < g_tw && v < g_th && g_outer[v][u]) outer = true;
+        empty &= CellAt(u, v) == kCellVoid;
+      }
+      if (!empty || (id ? g_blocks[id].closed : !outer)) continue;
+      if (!id) {
+        Fold *f = &g_fold[z][x];
+        f->p[0] = x * 8, f->p[1] = kWallHeight, f->p[2] = z * 8;
+      }
+      float sum = 0, total = 0;
+      for (int j = IntMax(z - 9, 0); j <= IntMin(z + 9, g_th); j++) {
+        for (int i = IntMax(x - 9, 0); i <= IntMin(x + 9, g_tw); i++) {
+          const Fold *f = &g_fold[j][i];
+          if (!f->ok || f->rise < 0.99f || (CellAt(i, j) != kCellWall && CellAt(i - 1, j) != kCellWall && CellAt(i, j - 1) != kCellWall && CellAt(i - 1, j - 1) != kCellWall)) continue;
+          float w = 1.0f / ((i - x) * (i - x) + (j - z) * (j - z) + 0.1f);
+          w *= w, sum += f->p[1] * w, total += w;
+        }
+      }
+      if (total > 0) g_fold[z][x].p[1] = sum / total;
+    }
+  }
+}
+
 // Folds the flat drawing into place: floor stays where it is, and the slanted
 // band around it is raised into a wall.
 static void FoldWalls(void) {
@@ -856,21 +1120,24 @@ static void FoldWalls(void) {
       f->p[0] = c[0] + dx * kWallLean;
       f->p[1] = GroundAt(c[0], c[1]) + f->rise * kWallHeight;
       f->p[2] = c[1] + dz * kWallLean;
-      f->out[0] = d > 0 ? dx / d * kCapWidth : 0;
-      f->out[1] = d > 0 ? dz / d * kCapWidth : 0;
+      float cap = HasBlocks() ? kTrimWidth : kCapWidth;
+      f->out[0] = d > 0 ? dx / d * cap : 0;
+      f->out[1] = d > 0 ? dz / d * cap : 0;
     }
   }
+  FoldBlocks();
 }
 
 // The walls nearest to the camera are left out so that it can look inside.
 static bool IsNearWall(int tx, int tz) {
-  float x = tx * 8 + 4, z = tz * 8 + 4, c[2];
-  // also the last tile of a side wall, where it turns towards the camera
-  return CellAt(tx, tz) == kCellWall && ((NearestFloor(x, z, c) && z > c[1]) || BlankCorner(tx, tz) >= 2);
+  float c[2];
+  return !BlockAt(tx, tz) && FacesAway(tx, tz) && (!HasBlocks() || (NearestFloor(tx * 8 + 4, tz * 8 + 4, c) && tz * 8 + 4 > c[1]));
 }
 
 static float g_edge_u, g_edge_v;  // a spot with the color of the outer edge of the walls
 static bool g_plain_edge;          // that edge is the same all around
+static bool g_plain_trim;         // or else the molding has the brightest of its colors
+static bool g_carved;              // it is, but for the joints between its stones
 
 // Straight walls drawn diagonally come out as zigzags when they are raised. If
 // the room has a piece of plain wall, that is used instead.
@@ -885,6 +1152,36 @@ static void FindBricks(void) {
       if (IsOpen(x, z - 1) && CellAt(x, z) == kCellLedge && (g_attr[z][x] & 0xf8) == 0x28 && CellAt(x, z + 1) == kCellLedge &&
           CellAt(x, z + 2) == kCellLedge && g_attr[z + 2][x] == 4 && IsUpper(x, z - 1) && !IsStairs(x, z + 1))
         g_brick_x = x, g_brick_z = z;
+}
+
+// The outer edge of walls made of carved stones: one color, crossed by dark joints.
+static bool FindCarvedEdge(void) {
+  static const int8 kTo[4][2] = { {-1, 0}, {0, -1}, {1, 0}, {0, 1} };
+  // each side on its own: some rooms have a wall of another kind on one of them
+  for (int k = 0; k < 4; k++) {
+    int count[16] = { 0 }, total = 0, best = 0;
+    for (int pass = 0; pass < 2; pass++) {
+      for (int z = 0; z < g_th; z++) {
+        for (int x = 0; x < g_tw; x++) {
+          if (g_cell[z][x] != kCellWall || CellAt(x + kTo[k][0], z + kTo[k][1]) != kCellVoid) continue;
+          for (int i = 0; i < 8; i++) {
+            int u = x * 8 + (kTo[k][0] ? (kTo[k][0] > 0) * 7 : i), v = z * 8 + (kTo[k][1] ? (kTo[k][1] > 0) * 7 : i);
+            int c = RoomPixel(u, v) & 15;
+            if (pass == 0) {
+              count[c]++, total++;
+            } else if (c == best && i && i < 7) {
+              g_edge_u = u + 0.5f, g_edge_v = v + 0.5f;
+              return true;
+            }
+          }
+        }
+      }
+      for (int c = 1; c < 16; c++)
+        if (count[c] > count[best]) best = c;
+      if (total < 32 || count[best] * 4 < total * 3) break;
+    }
+  }
+  return false;
 }
 
 static void FindPlainWall(void) {
@@ -929,6 +1226,47 @@ static float WallShade(const float p[3], float rise, float side) {
   return side * (0.74f + 0.26f * fminf(d * 1.6f, 1.0f));
 }
 
+// A piece of wall that got wider than its drawing, as around the outward corners, where
+// the stones would come out slanted: it is laid with the ones of a plain wall instead.
+static void PlainTri(const float p[3][3], const float rise[3], const float shade[3]) {
+  int axis = fmaxf(fabsf(p[0][0] - p[1][0]), fmaxf(fabsf(p[1][0] - p[2][0]), fabsf(p[2][0] - p[0][0]))) >=
+             fmaxf(fabsf(p[0][2] - p[1][2]), fmaxf(fabsf(p[1][2] - p[2][2]), fabsf(p[2][2] - p[0][2]))) ? 0 : 2;
+  float w = g_plain_w * 8, lo = fminf(p[0][axis], fminf(p[1][axis], p[2][axis])), hi = fmaxf(p[0][axis], fmaxf(p[1][axis], p[2][axis]));
+  for (float from = floorf(lo / w) * w; from < hi; from += w) {
+    float a[8][5], b[8][5];
+    int n = 3;
+    for (int i = 0; i < 3; i++) memcpy(a[i], p[i], sizeof(p[i])), a[i][3] = rise[i], a[i][4] = shade[i];
+    for (int side = 0; side < 2; side++) {
+      float at = side ? from + w : from, k = side ? -1 : 1;
+      int m = 0;
+      for (int i = 0; i < n; i++) {
+        const float *q = a[i], *t = a[(i + 1) % n];
+        float d0 = (q[axis] - at) * k, d1 = (t[axis] - at) * k;
+        if (d0 >= 0) memcpy(b[m++], q, sizeof(b[0]));
+        if ((d0 >= 0) != (d1 >= 0)) {
+          for (int j = 0; j < 5; j++) b[m][j] = q[j] + (t[j] - q[j]) * d0 / (d0 - d1);
+          m++;
+        }
+      }
+      memcpy(a, b, sizeof(a)), n = m;
+    }
+    for (int i = 1; i + 1 < n; i++) {
+      const int at[3] = { 0, i, i + 1 };
+      for (int j = 0; j < 3; j++) {
+        const float *q = a[at[j]];
+        Put(q[0], q[1], q[2], g_plain_x * 8 + fminf(fmaxf(q[axis] - from, 0.05f), w - 0.05f),
+            g_plain_z * 8 + fminf((1 - q[3]) * 24, 23.95f), q[4]);
+      }
+    }
+  }
+}
+
+static bool IsStretched(const float a[3], const float b[3], const float c[3]) {
+  float x = fmaxf(fabsf(a[0] - b[0]), fmaxf(fabsf(b[0] - c[0]), fabsf(c[0] - a[0])));
+  float z = fmaxf(fabsf(a[2] - b[2]), fmaxf(fabsf(b[2] - c[2]), fabsf(c[2] - a[2])));
+  return fmaxf(x, z) > 11;
+}
+
 static void EmitCell(int tx, int tz) {
   static const uint8 kAt[4][2] = { {0, 0}, {1, 0}, {1, 1}, {0, 1} };
   const Fold *f[4];
@@ -937,7 +1275,7 @@ static void EmitCell(int tx, int tz) {
   bool wall = g_cell[tz][tx] == kCellWall;
   int near = wall ? NearestFloor(tx * 8 + 4, tz * 8 + 4, c) : 0;
   if (near)
-    side = c[0] > tx * 8 + 4.01f ? 0.80f : c[0] < tx * 8 + 3.99f ? 0.88f : 0.98f;
+    side = c[1] < tz * 8 + 3.99f ? 0.5f : c[0] > tx * 8 + 4.01f ? 0.80f : c[0] < tx * 8 + 3.99f ? 0.88f : 0.98f;
   for (int i = 0; i < 4; i++) {
     int x = tx + kAt[i][0], z = tz + kAt[i][1];
     f[i] = &g_fold[z][x];
@@ -975,6 +1313,17 @@ static void EmitCell(int tx, int tz) {
   for (int i = 0; i < 4; i++) low += p[i][1] < fminf(fminf(p[0][1], p[1][1]), fminf(p[2][1], p[3][1])) + 0.5f;
   bool along = wall ? base == 3 : g_cell[tz][tx] == kCellLedge && (low == 3 || low == 1);
   bool turn = (along && IsSlopeAttr(g_attr[tz][tx])) ? b < a : b > a + 0.01f;
+  if (wall && g_carved && g_plain_x >= 0 && near != 3 &&
+      (turn ? IsStretched(p[1], p[2], p[3]) || IsStretched(p[1], p[3], p[0]) : IsStretched(p[0], p[1], p[2]) || IsStretched(p[0], p[2], p[3]))) {
+    for (int k = 0; k < 2; k++) {
+      int at[3] = { turn, (turn + 1 + k) & 3, (turn + 2 + k) & 3 };
+      float q[3][3], rise[3], s[3];
+      for (int i = 0; i < 3; i++) memcpy(q[i], p[at[i]], sizeof(q[i])), rise[i] = f[at[i]]->rise, s[i] = shade[at[i]];
+      if (IsStretched(q[0], q[1], q[2])) PlainTri(q, rise, s);
+      else for (int i = 0; i < 3; i++) Put(q[i][0], q[i][1], q[i][2], uv[at[i]][0], uv[at[i]][1], s[i]);
+    }
+    return;
+  }
   if (turn) {
     float p2[4][3], uv2[4][2], s2[4];
     for (int i = 0; i < 4; i++) {
@@ -1020,6 +1369,82 @@ static void SlabFace(float x0, float x1, float z, float h) {
   FrontQuad(x0, x1, z, h - kSlab, h, g_edge_u, g_edge_u, g_edge_v, g_edge_v, 0.50f, 0.22f);
 }
 
+// The piece of it between two points of the wall. In a dungeon it is a molding: a line
+// of shadow, a lit edge, the flat part, and the dark where it meets the top of the block.
+// It goes down a little towards the inside, so that where two pieces of it cross the one
+// whose edge is closer is seen, and they meet in a clean corner.
+static void CapQuad(const Fold *a, const Fold *b, const float uv[4][2]) {
+  static const float kAt[5] = { 0, 0.10f, 0.28f, 0.80f, 1 }, kShade[4] = { 0.60f, 1.18f, 0.92f, 0.46f };
+  if (!HasBlocks()) {
+    Quad((float[4][3]){ {a->p[0] + a->out[0], a->p[1], a->p[2] + a->out[1]}, {b->p[0] + b->out[0], b->p[1], b->p[2] + b->out[1]},
+                        {b->p[0], b->p[1], b->p[2]}, {a->p[0], a->p[1], a->p[2]} }, uv, (float[4]){ 1.10f, 1.10f, 1.10f, 1.10f });
+    return;
+  }
+  float dx = b->p[0] - a->p[0], dz = b->p[2] - a->p[2], len = sqrtf(dx * dx + dz * dz);
+  if (len < 0.05f) return;
+  float nx = -dz / len, nz = dx / len;
+  if (nx * (a->out[0] + b->out[0]) + nz * (a->out[1] + b->out[1]) < 0) nx = -nx, nz = -nz;
+  for (int i = 0; i < 4; i++) {
+    float q[4][3], w[4][2], s = kShade[i];
+    for (int k = 0; k < 4; k++) {
+      bool first = k == 0 || k == 3;
+      const Fold *f = first ? a : b;
+      float t = k < 2 ? kAt[i + 1] : kAt[i];
+      // as far along the wall as the corner with the next piece
+      float along = (f->out[0] * dx + f->out[1] * dz) / len;
+      along = first ? fminf(along, 0) : fmaxf(along, 0);
+      q[k][0] = f->p[0] + (nx * kTrimWidth + dx / len * along) * t, q[k][1] = f->p[1] - t;
+      q[k][2] = f->p[2] + (nz * kTrimWidth + dz / len * along) * t;
+      for (int j = 0; j < 2; j++) w[k][j] = uv[3 - k][j] + (uv[k][j] - uv[3 - k][j]) * t;
+    }
+    Quad(q, w, (float[4]){ s, s, s, s });
+  }
+}
+
+// The flat top of a block, in the color of the surroundings, and its side where it ends
+// next to something that was left out.
+static void EmitBlockTop(int tx, int tz) {
+  static const uint8 kAt[4][2] = { {0, 0}, {1, 0}, {1, 1}, {0, 1} };
+  static const int8 kTo[4][2] = { {0, -1}, {1, 0}, {0, 1}, {-1, 0} };
+  float p[4][3], uv[4][2];
+  for (int i = 0; i < 4; i++) {
+    memcpy(p[i], g_fold[tz + kAt[i][1]][tx + kAt[i][0]].p, sizeof(p[i]));
+    p[i][1] -= 1.5f, uv[i][0] = g_edge_u, uv[i][1] = g_edge_v;
+  }
+  bool top = CellAt(tx, tz) == kCellVoid;
+  float s = !g_outer[tz][tx] && g_blocks[g_block[tz][tx]].closed ? -1 : -2;
+  if (top) Quad(p, uv, (float[4]){ s, s, s, s });
+  for (int k = 0; k < 4 && !g_outer[tz][tx]; k++) {
+    int u = tx + kTo[k][0], v = tz + kTo[k][1], j = (k + 1) & 3;
+    if (u >= 0 && v >= 0 && u < g_tw && v < g_th && g_outer[v][u]) continue;
+    if (BlockAt(u, v) || !(CellAt(u, v) == kCellVoid || IsNearWall(u, v)) || (CellAt(u, v) == kCellWall && g_way[v][u])) continue;
+    Quad((float[4][3]){ {p[k][0], p[k][1], p[k][2]}, {p[j][0], p[j][1], p[j][2]}, {p[j][0], -kSlab, p[j][2]}, {p[k][0], -kSlab, p[k][2]} },
+         uv, (float[4]){ s, s, s, s });
+  }
+}
+
+// A way out through a block: the walls on both sides of it, and the ground as far as
+// the block goes, darker towards the outside.
+static void EmitPassage(int tx, int tz) {
+  float h = g_fold[tz][tx].ok ? g_fold[tz][tx].p[1] - g_fold[tz][tx].rise * kWallHeight : 0;
+  for (int k = 0; k < 2; k++) {
+    int u = k ? tx + 1 : tx - 1, x = tx + k;
+    if (!BlockAt(u, tz)) continue;
+    const Fold *a = &g_fold[tz][x], *b = &g_fold[tz + 1][x];
+    float s0 = 0.34f - 0.20f * a->rise, s1 = 0.34f - 0.20f * b->rise;
+    if (a->ok && b->ok)
+      Quad((float[4][3]){ {a->p[0], a->p[1], a->p[2]}, {b->p[0], b->p[1], b->p[2]}, {b->p[0], h, b->p[2]}, {a->p[0], h, a->p[2]} },
+           (float[4][2]){ {g_edge_u, g_edge_v}, {g_edge_u, g_edge_v}, {g_edge_u, g_edge_v}, {g_edge_u, g_edge_v} }, (float[4]){ s0, s1, s1, s0 });
+  }
+  if (tz + 1 < g_th && g_way[tz + 1][tx] && g_cell[tz + 1][tx] == kCellWall) return;
+  float z0 = tz * 8 + 8, z1 = z0;
+  for (int i = 0; i < 2; i++)
+    if (g_fold[tz + 1][tx + i].ok) z1 = fmaxf(z1, g_fold[tz + 1][tx + i].p[2] + kTrimWidth);
+  float u0 = tx * 8, v = z0 - 0.5f;
+  Quad((float[4][3]){ {u0, h, z0}, {u0 + 8, h, z0}, {u0 + 8, h, z1}, {u0, h, z1} },
+       (float[4][2]){ {u0, v}, {u0 + 8, v}, {u0 + 8, v}, {u0, v} }, (float[4]){ 0.16f, 0.16f, 0.02f, 0.02f });
+}
+
 // Top of the walls, along the sides of this tile that face the void.
 static void EmitCap(int tx, int tz, bool cut) {
   static const uint8 kSide[4][4] = { {0, 0, 1, 0}, {1, 0, 1, 1}, {1, 1, 0, 1}, {0, 1, 0, 0} };
@@ -1033,10 +1458,9 @@ static void EmitCap(int tx, int tz, bool cut) {
     float ix = kAt[(blank + 2) & 3][0] * 2 - 1, iz = kAt[(blank + 2) & 3][1] * 2 - 1;
     float ax = (tx + ka[0]) * 8, az = (tz + ka[1]) * 8, bx = (tx + kb[0]) * 8, bz = (tz + kb[1]) * 8;
     float uv[4][2] = { {ax + ix, az + iz}, {bx + ix, bz + iz}, {bx + ix * 4, bz + iz * 4}, {ax + ix * 4, az + iz * 4} };
-    if (g_plain_edge)
+    if (g_plain_edge || g_plain_trim)
       for (int i = 0; i < 4; i++) uv[i][0] = g_edge_u, uv[i][1] = g_edge_v;
-    Quad((float[4][3]){ {a->p[0] + a->out[0], a->p[1], a->p[2] + a->out[1]}, {b->p[0] + b->out[0], b->p[1], b->p[2] + b->out[1]},
-                        {b->p[0], b->p[1], b->p[2]}, {a->p[0], a->p[1], a->p[2]} }, uv, (float[4]){ 1.10f, 1.10f, 1.10f, 1.10f });
+    CapQuad(a, b, uv);
     return;
   }
   for (int k = 0; k < 4; k++) {
@@ -1044,21 +1468,18 @@ static void EmitCap(int tx, int tz, bool cut) {
       continue;
     const Fold *a = &g_fold[tz + kSide[k][1]][tx + kSide[k][0]], *b = &g_fold[tz + kSide[k][3]][tx + kSide[k][2]];
     if (!a->ok || !b->ok || a->rise < 0.99f || b->rise < 0.99f ||
-        fabsf(a->p[0] - b->p[0]) + fabsf(a->p[2] - b->p[2]) > 40)
+        fabsf(a->p[0] - b->p[0]) + fabsf(a->p[2] - b->p[2]) > (HasBlocks() ? 72 : 40))
       continue;
-    float q[4][3] = { {a->p[0] + a->out[0], a->p[1], a->p[2] + a->out[1]},
-                      {b->p[0] + b->out[0], b->p[1], b->p[2] + b->out[1]},
-                      {b->p[0], b->p[1], b->p[2]}, {a->p[0], a->p[1], a->p[2]} };
     int ix = -kTo[k][0], iz = -kTo[k][1];
     int ex = tx * 8 + (ix < 0 ? 7 : 0), ez = tz * 8 + (iz < 0 ? 7 : 0);
     float uv[4][2];
     for (int i = 0; i < 4; i++) {
       bool second = i == 1 || i == 2;
       float n = i >= 2 ? 7 : 2;
-      uv[i][0] = g_plain_edge ? g_edge_u : iz ? (tx + kSide[k][second ? 2 : 0]) * 8 : ex + 0.5f + ix * n;
-      uv[i][1] = g_plain_edge ? g_edge_v : ix ? (tz + kSide[k][second ? 3 : 1]) * 8 : ez + 0.5f + iz * n;
+      uv[i][0] = g_plain_edge || g_plain_trim ? g_edge_u : iz ? (tx + kSide[k][second ? 2 : 0]) * 8 : ex + 0.5f + ix * n;
+      uv[i][1] = g_plain_edge || g_plain_trim ? g_edge_v : ix ? (tz + kSide[k][second ? 3 : 1]) * 8 : ez + 0.5f + iz * n;
     }
-    Quad(q, uv, (float[4]){ 1.10f, 1.10f, 1.10f, 1.10f });
+    CapQuad(a, b, uv);
     if (cut && (k == 1 || k == 3)) {
       const Fold *f = k == 3 ? a : b;
       float o[3] = { f->p[0] + f->out[0], f->p[1], f->p[2] };
@@ -1263,7 +1684,7 @@ enum { kPegHeight = 9 };
 static float g_peg[2];
 
 static bool IsPeg(int tx, int tz) {
-  return tx >= 0 && tz >= 0 && tx < g_tw && tz < g_th && (g_attr[tz][tx] & 0xfe) == 0x66;
+  return tx >= 0 && tz >= 0 && tx < g_tw && tz < g_th && (g_attr[tz][tx] & 0xfe) == 0x66 && !BlockAt(tx, tz);
 }
 
 static bool FollowPegs(bool at_once) {
@@ -1387,7 +1808,7 @@ static void AddWallCandles(void) {
 // Where a wall in front runs diagonally only the half of the tile that is floor
 // stays, with the edge of the floor along the diagonal.
 static bool EmitFrontDiagonal(int x, int z) {
-  if (CellAt(x, z) != kCellWall || !IsSlopeAttr(g_attr[z][x]) || !IsOpen(x, z - 1) || IsOpen(x, z + 1))
+  if (CellAt(x, z) != kCellWall || BlockAt(x, z) || !IsSlopeAttr(g_attr[z][x]) || !IsOpen(x, z - 1) || IsOpen(x, z + 1))
     return false;
   bool w = IsOpen(x - 1, z), e = IsOpen(x + 1, z);
   if (w == e)
@@ -1456,25 +1877,45 @@ static void EmitSlide(void) {
   float x0 = g_slide.edge * 8 + g_slide.shift, z0 = g_slide.z0 * 8, z1 = g_slide.z1 * 8;
   // the wall of the room behind it, where this one ends up
   int back = side > 0 ? 0 : g_tw - 1;
-  while (back >= 0 && back < g_tw && CellAt(back, zc) != kCellFloor) back += side;
+  while (back >= 0 && back < g_tw && !IsOpen(back, zc)) back += side;
   float far = (side > 0 ? back : back + 1) * 8 - side * kWallBand * kWallLean;
   float top = x0 - side * kWallBand * kWallLean, rim = top - side * kCapWidth;
-  if ((top - far) * side <= 0)
+  if ((top - far) * side <= 12)  // open, but for the thickness of the drawing
     return;
   if ((rim - far) * side < 0) rim = far;
+  // the wall goes on after it; that part starts with a corner
+  bool goes_on = HasBlocks() && !g_slide.shift && IsOpen(g_slide.edge - (side < 0), g_slide.z1);
+  // or it meets the wall nearest to the camera
+  bool meets = !g_slide.shift && (BlockAt(g_slide.edge, g_slide.z1) || BlockAt(g_slide.edge - 1, g_slide.z1));
   for (int i = 0; i < g_num_bars; i++) {
     float p[4][3], uv[4][2], shade[4], u = i % g_tw * 8, v = (g_th + i / g_tw) * 8;
     static const uint8 kAt[4][2] = { {0, 0}, {1, 0}, {1, 1}, {0, 1} };
     for (int k = 0; k < 4; k++) {
       float d = (g_slide.edge - g_bars[i].x - kAt[k][0]) * side * 8, z = (g_bars[i].z + kAt[k][1]) * 8;
       p[k][0] = x0 - side * d * kWallLean, p[k][1] = d / kWallBand * kWallHeight;
-      p[k][2] = z == z0 ? z0 - d * kWallLean : z;
+      p[k][2] = z == z0 ? z0 - d * kWallLean : z == z1 && meets ? z1 + d / kWallBand * kBehind : z == z1 && goes_on ? z1 + d * kWallLean : z;
       uv[k][0] = u + kAt[k][0] * 8, uv[k][1] = v + kAt[k][1] * 8;
       shade[k] = (side > 0 ? 0.88f : 0.80f) * (0.74f + 0.26f * fminf(d / kWallBand * 1.6f, 1));
     }
     Quad(p, uv, shade);
   }
   float zn = z0 - kWallBand * kWallLean, a = fminf(top, rim), b = fmaxf(top, rim), u = g_edge_u, v = g_edge_v;
+  if (HasBlocks()) {
+    // what is behind it is not to be seen before it opens: all of it looks like the surroundings
+    Fold q[2] = { { .p = { top, kWallHeight + 1, zn }, .out = { -side * kTrimWidth, -kTrimWidth } }, { .p = { top, kWallHeight + 1, z1 + (meets ? kBehind : goes_on ? kWallBand * kWallLean : 0) }, .out = { -side * kTrimWidth, goes_on || meets ? kTrimWidth : 0 } } };
+    float s[4] = { -2, -2, -2, -2 }, h = kWallHeight + (meets ? 1.5f : 0), hide = fminf((top - far) * side, kWallBand + kTrimWidth) + (meets ? kTrimWidth + 4 : 0);
+    float x1 = far - side * hide, z2 = z1 + (meets ? kBehind + kTrimWidth + 4 : kWallBand), zb = zn - kTrimWidth - 4;
+    CapQuad(&q[0], &q[1], (float[4][2]){ {u, v}, {u, v}, {u, v}, {u, v} });
+    // where it ends
+    if (!goes_on && !meets) {
+      Quad((float[4][3]){ {rim, h, z1}, {top, h, z1}, {x0, 0, z1}, {rim, 0, z1} }, (float[4][2]){ {u, v}, {u, v}, {u, v}, {u, v} },
+           (float[4]){ 0.62f, 0.62f, 0.5f, 0.5f });
+      FrontQuad(fminf(rim, x0), fmaxf(rim, x0), z1, -kSlab, 0, u, u, v, v, 0.5f, 0.22f);
+    }
+    Quad((float[4][3]){ {rim, h, zb}, {x1, h, zb}, {x1, h, z2}, {rim, h, z2} }, (float[4][2]){ {u, v}, {u, v}, {u, v}, {u, v} }, s);
+    Quad((float[4][3]){ {rim, h, z2}, {x1, h, z2}, {x1, -kSlab, z2}, {rim, -kSlab, z2} }, (float[4][2]){ {u, v}, {u, v}, {u, v}, {u, v} }, s);
+    return;
+  }
   FlatQuad(a, b, zn, z1, kWallHeight, u, u, v, v, 1.10f);
   FlatQuad(fminf(far, rim), fmaxf(far, rim), zn, z1, kWallHeight, 0.5f, 0.5f, 0.5f, 0.5f, 0.6f);
   FrontQuad(fminf(far, top), fmaxf(far, top), z1, 0, kWallHeight, u, u, v, v, 0.62f, 0.5f);
@@ -1518,6 +1959,31 @@ static void UnderFace(float x0, float z0, float x1, float z1, int tx, int tz) {
        (float[4][2]){ {u, v}, {u + w, v}, {u + w, v + h}, {u, v + h} }, (float[4]){ top, top, low, low });
 }
 
+// The brightest color with some presence along the outer edge of the walls.
+static bool FindTrimColor(void) {
+  static uint16 count[256], at_x[256], at_z[256];
+  int total = 0, best = -1, light = -1;
+  memset(count, 0, sizeof(count));
+  for (int z = 0; z < g_th; z++) {
+    for (int x = 0; x < g_tw; x++) {
+      if (g_cell[z][x] != kCellWall || (CellAt(x - 1, z) != kCellVoid && CellAt(x + 1, z) != kCellVoid)) continue;
+      for (int i = 0; i < 64; i++) {
+        int c = RoomPixel(x * 8 + i % 8, z * 8 + i / 8) & 255;
+        if (!c) continue;
+        total++;
+        if (!count[c]++) at_x[c] = x * 8 + i % 8, at_z[c] = z * 8 + i / 8;
+      }
+    }
+  }
+  for (int c = 1; c < 256; c++) {
+    int p = aux_palette_buffer[c], l = (p & 31) * 3 + (p >> 5 & 31) * 6 + (p >> 10 & 31);
+    if (count[c] * 12 >= total && l > light) light = l, best = c;
+  }
+  if (best < 0 || !count[best]) return false;
+  g_edge_u = at_x[best] + 0.5f, g_edge_v = at_z[best] + 0.5f;
+  return true;
+}
+
 static void BuildRoom(void) {
   memset(g_used, 0, sizeof(g_used));
   memset(g_surface, 0, sizeof(g_surface));
@@ -1527,6 +1993,8 @@ static void BuildRoom(void) {
   g_pot_x = -1;
   FindLevels();
   FindGround();
+  FindWaysOut();
+  FindBlocks();
   FoldWalls();
   FindWindow();
 
@@ -1552,25 +2020,14 @@ static void BuildRoom(void) {
         g_edge_u = x * 8 + 1.5f, g_edge_v = z * 8 + 4;
     }
   }
+  g_carved = !g_plain_edge && HasBlocks() && FindCarvedEdge();
+  g_plain_edge |= g_carved;
+  g_plain_trim = !g_plain_edge && HasBlocks() && FindTrimColor();
   FindPlainWall();
   FindBricks();
-  for (int z = 0; z < g_th; z++) {
-    for (int x = 1; x < g_tw - 1; x++) {
-      const RoomObj *o = OwnerOf(x, z);
-      if (!(g_used[z][x] & 2) || (g_attr[z][x] & 0xf0) != 0x80 || !(g_lower[z][x] || (o && (o->kind & 0xf00) == kRoomObjDoor)))
-        continue;
-      // shut: the leaf is further in and only the outermost part still counts as a way through
-      int j = z;
-      while (CellAt(x, j) == kCellWall && (g_attr[j][x] & 0xf0) != 0xf0) j--;
-      // or a face carved into the wall is in between
-      const RoomObj *above = z ? OwnerOf(x, z - 1) : NULL;
-      if (CellAt(x, j) == kCellWall || (above && above->kind == 0x3b))
-        continue;
-      for (int i = x - 1; i <= x + 1; i++) {
-        if (g_cell[z][i] == kCellWall) g_used[z][i] |= 4;
-      }
-    }
-  }
+  for (int z = 0; z < g_th; z++)
+    for (int x = 0; x < g_tw; x++)
+      if (g_way[z][x] && g_cell[z][x] == kCellWall) g_used[z][x] |= 4;
 
   AddWallCandles();
   EmitWallProps();
@@ -1579,8 +2036,10 @@ static void BuildRoom(void) {
       if (g_cell[z][x] == kCellFloor && !g_used[z][x]) {
         const RoomObj *o = OwnerOf(x, z);
         const ObjShape *s = o ? ShapeOf(o->kind) : NULL;
-        // upright things may start above what can be bumped into
-        if (IsSolidAttr(g_attr[z][x]) || (s && s->depth && z + 1 < g_th && IsSolidAttr(g_attr[z + 1][x]) && OwnerOf(x, z + 1) == o))
+        // upright things may start above what can be bumped into; the corners of the slope
+        // around a pit only look like something solid
+        if (!(o && o->kind >= 0x225 && o->kind <= 0x228) &&
+            (IsSolidAttr(g_attr[z][x]) || (s && s->depth && z + 1 < g_th && IsSolidAttr(g_attr[z + 1][x]) && OwnerOf(x, z + 1) == o)))
           EmitFurniture(x, z);
       }
   EmitPegs();
@@ -1590,13 +2049,16 @@ static void BuildRoom(void) {
   for (int z = 0; z < g_th; z++) {
     for (int x = 0; x < g_tw; x++) {
       int c = g_cell[z][x], used = g_used[z][x];
-      if (c == kCellVoid || (g_over_pit && g_attr[z][x] == 0x20 && TileAt(x, z) == TileAt(0, 0)))
+      if (g_block[z][x] || g_outer[z][x]) EmitBlockTop(x, z);
+      if (c == kCellVoid || g_scrap[z][x] || (g_over_pit && g_attr[z][x] == 0x20 && TileAt(x, z) == TileAt(0, 0)))
         continue;
       bool below_cut = z + 1 >= g_th || (g_used[z + 1][x] & 2);
       if (used & 4) {
         float h = g_fold[z][x].ok ? g_fold[z][x].p[1] - g_fold[z][x].rise * kWallHeight : 0;
         FlatQuad(x * 8, x * 8 + 8, z * 8, z * 8 + 8, h, x * 8, x * 8 + 8, z * 8, z * 8 + 8, 0.95f);
-        if (!(z + 1 < g_th && (g_used[z + 1][x] & 4)))
+        if (HasBlocks())
+          EmitPassage(x, z);
+        else if (!(z + 1 < g_th && (g_used[z + 1][x] & 4)))
           SlabFace(x * 8, x * 8 + 8, z * 8 + 8, h);
       } else if (EmitFrontDiagonal(x, z)) {
         continue;
@@ -1959,6 +2421,13 @@ static bool IsWorm(int who) {
   return !g_world && k >= 0 && k < 16 && (sprite_type[k] == 0x09 || sprite_type[k] == 0x18);
 }
 
+// The king with the mask is as deep as he is tall: he stands on his claws, whatever his head
+// and his tail do. The bits of the mask fly before him.
+static bool IsKing(int who, bool mask) {
+  int k = who - kOwner_Sprite;
+  return !g_world && k >= 0 && k < 16 && sprite_type[k] == 0x92 && (sprite_C[k] == 128) == mask;
+}
+
 // Their pieces come in order: two eyes, the head, and the rest of them, each either one
 // piece or four that form a square.
 static void JoinSegments(const Piece *pc, int *parent) {
@@ -2013,6 +2482,9 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
       real = (ppu->oam[j * 2 + 1] & 0x1ff) < 0x20 && abs((ppu->oam[j * 2] & 0xff) - (a & 0xff)) <= 3 && d >= 5 && d <= 11;
     }
     if (!real || size > 16)
+      continue;
+    // the spark of a blow on the mask is sent to a place that makes no sense, often off the screen
+    if (!g_world && known && own->who[i] == kOwner_None && sy >= 0xe0 && sy < 0xf0)
       continue;
     int link_line = link_y_coord - BG2VOFS_copy2;
     if (sx >= 256 + ppu->extraLeftRight) sx -= 512;
@@ -2105,7 +2577,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
       if (link_group >= 0 && (FindGroup(parent, i) == FindGroup(parent, link_group) ||
                               FindGroup(parent, j) == FindGroup(parent, link_group))) continue;
       if (pc[i].who != pc[j].who) continue;
-      int gap = pc[i].who ? 8 : 0;  // the hand is not always drawn between arm and sword
+      int gap = IsKing(pc[i].who, false) ? 256 : pc[i].who ? 8 : 0;  // the hand is not always drawn between arm and sword
       if (pc[i].x < pc[j].x + pc[j].size + gap && pc[j].x < pc[i].x + pc[i].size + gap &&
           pc[i].y <= pc[j].y + pc[j].size + gap && pc[j].y <= pc[i].y + pc[i].size + gap)
         parent[FindGroup(parent, j)] = FindGroup(parent, i);
@@ -2141,6 +2613,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
       foot[pc[i].group] = pc[i].ground + 3;
   // the piece of a figure that is at his position moves along with that
   bool placed[kOwner_Count] = { false };
+  int king = -1000;
   for (int n = 0; n < 256; n++) {
     int i = n & 127, g = pc[i].group, who = pc[i].who;
     if (!pc[i].size || pc[i].flame || who < kOwner_Sprite || who >= kOwner_Ancilla || placed[who] || IsWorm(who)) continue;
@@ -2150,6 +2623,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     if (left[g] > x + 16 || right[g] < x || top[g] > y - z + 24 || (n >= 128 && foot[g] < y - z - 16)) continue;
     placed[who] = true;
     foot[g] = SteadyFoot(who, n < 128 ? foot[g] - z : foot[g]);
+    if (IsKing(who, false)) foot[g] = king = y + 37;
   }
   if (flame_group >= 0)
     foot[flame_group] = AncY(flame_slot) + 20;
@@ -2170,7 +2644,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     base[g] = 0, lying[g] = -1, line[g] = foot[g], limit[g] = 10000, flat[g] = false;
     if (foot[g] == -1000) continue;
     int type = pc[g].who >= kOwner_Sprite && pc[g].who < kOwner_Sprite + 16 ? sprite_type[pc[g].who - kOwner_Sprite] : -1;
-    round[g] = !g_world && (type == 0x1e || type == 0x93 || IsWorm(pc[g].who));  // crystal switch, bumper
+    round[g] = !g_world && (type == 0x1e || type == 0x93 || type == 0x92 || IsWorm(pc[g].who));  // crystal switch, bumper
     if (!g_world && type == 0x63) {  // the pit in the sand
       flat[g] = true, base[g] = GroundAt((left[g] + right[g]) * 0.5f, foot[g] - 4) + 0.3f;
       continue;
@@ -2273,6 +2747,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     float v1 = v + s;
     if (h1 > limit[g]) v += (h1 - limit[g]) / (h1 - h0) * s, h1 = limit[g];
     float shade = pc[i].flame ? 1.5f : 1.0f;
+    int first = g_nvtx;
     if (sword[i] && n < 128) {
       for (int t = 0; t < (int)(s * s); t++) {
         int px = t % (int)s, py = t / (int)s;
@@ -2297,6 +2772,8 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
       Quad((float[4][3]){ {AT(x0, k1), h1, z}, {AT(x1, k1), h1, z}, {AT(x1, k0), h0, z}, {AT(x0, k0), h0, z} },
            (float[4][2]){ {u, v}, {u + s, v}, {u + s, v1}, {u, v1} }, (float[4]){ shade, shade, shade, shade });
 #undef AT
+      if (king > z && IsKing(pc[i].who, true))
+        for (int j = first; j < g_nvtx; j++) BringNearer(&g_vtx[j], (king + 1 - z) * 1.3f / cosf(kPitch));
       continue;
     }
     FrontQuad(x0, x0 + s * k, z, h0, h1, u, u + s, v, v1, shade, shade);
@@ -2698,6 +3175,16 @@ bool Room3D_IsScrollWait(void) {
   return g_active && g_world && !player_is_indoors && main_module_index == 9 && submodule_index >= 1 && submodule_index <= 7;
 }
 
+// How far the colors of the room have faded out, 0 when it is black.
+static float PaletteLevel(void) {
+  int now = 0, full = 0;
+  for (int i = 0x20; i < 0x80; i++) {
+    uint16 a = main_palette_buffer[i], b = aux_palette_buffer[i];
+    now += (a & 31) + (a >> 5 & 31) + (a >> 10 & 31), full += (b & 31) + (b >> 5 & 31) + (b >> 10 & 31);
+  }
+  return full > 0 ? fminf((float)now / full, 1) : 1;
+}
+
 void Room3D_Capture(int width, int height, uint32 render_flags) {
   bool was_active = g_active;
   bool was_world = g_world && was_active;
@@ -2733,6 +3220,14 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
   int org_x = tw == 64 ? 0 : (link_x_coord >> 8 & 1) * 32, org_z = th == 64 ? 0 : (link_y_coord >> 8 & 1) * 32;
   static int last_room = -1;
   int room = IsVictory() ? last_room : dungeon_room_index;
+  // On a staircase the number is already that of the next room, while this one is still
+  // seen as it fades out: that goes on until there are other tiles.
+  static uint32 last_sum;
+  uint32 sum = 0;
+  for (int i = 0; i < 0x1000; i++) sum = sum * 31 + (dung_bg2[i] & ~0x2000);  // the door gets in front of Link
+  if (main_module_index == 7 && submodule_index && was_active && room != last_room && sum == last_sum)
+    room = last_room, tw = g_tw, th = g_th, org_x = g_org_x, org_z = g_org_z;
+  last_sum = sum;
   static bool usable;
   bool moved = !was_active || room != last_room || tw != g_tw || th != g_th ||
                org_x != g_org_x || org_z != g_org_z;
@@ -2744,16 +3239,25 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
   uint8 now = ready | (g_zenv.ppu->brightness != 0) | (main_module_index == 7 && submodule_index == 0) << 1;
   changed |= now != ready;
   ready = now;
+  // What can be walked on comes row by row in the next frames, and the shape depends on
+  // it: until then what it is going to be is used.
+  static bool arriving;
+  if (room != last_room) arriving = was_active;
+  arriving &= main_module_index == 7 && submodule_index && overworld_map_state != 5;
   if (room != last_room) {
     last_room = room;
     TraceRoom(last_room);
   }
   g_tw = tw, g_th = th, g_org_x = org_x, g_org_z = org_z;
+  static uint8 attrs[0x2000];
+  if (arriving) memcpy(attrs, dung_bg2_attr_table, 0x2000), memcpy(dung_bg2_attr_table, g_early_attr, 0x2000);
   changed |= MergeLayers();
   if (changed)
     usable = SortCells();
-  if (!usable)
+  if (!usable) {
+    if (arriving) memcpy(dung_bg2_attr_table, attrs, 0x2000);
     return;
+  }
   uint8 pal[256][3];
   BuildPalette(pal);
   if (!HasFallen()) {
@@ -2763,7 +3267,7 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
   }
   // surroundings: the filler around the room, darkened
   for (int i = 0; i < 3; i++)
-    g_clear[i] = g_room_px[i] / 255.0f * (dung_want_lights_out ? 0.04f : g_open_sky ? 0.7f : 0.35f);
+    g_clear[i] = g_room_px[i] / 255.0f * (dung_want_lights_out ? 0.04f : g_open_sky ? 0.7f : HasBlocks() ? 0.11f : 0.35f);
   if (g_open_sky) {  // it is also seen through the walls
     uint8 sky[3] = { g_room_px[0], g_room_px[1], g_room_px[2] };
     for (int i = 0; i < g_tw * g_th * 64; i++)
@@ -2775,6 +3279,7 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
     BuildRoom();
     g_room_end = g_nvtx;
   }
+  if (arriving) memcpy(dung_bg2_attr_table, attrs, 0x2000);
   g_nvtx = g_room_end;
   FollowTorches(moved);
   UpdateCharge(moved);
@@ -2788,6 +3293,10 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
   int fixed = IntMax(IntMax(ppu->fixedColorR, ppu->fixedColorG), ppu->fixedColorB);
   if (!HasFallen()) g_dark = dung_want_lights_out ? fixed / 31.0f : 0;
   g_glow_level = ppu->brightness / 15.0f * (dung_want_lights_out ? 1.0f : (ppu->mathEnabled & 2) ? 1.0f - fixed / 31.0f : 1.0f);
+  if (main_module_index == 7 && submodule_index == 24)  // the room fades by its colors, before the maiden speaks
+    g_glow_level *= subsubmodule_index ? 0 : 1 - IntMin(palette_filter_countdown, 32) / 32.0f;
+  else if (main_module_index == 7 && submodule_index)
+    g_glow_level *= PaletteLevel();  // and on staircases
   g_ticks++;
   UpdateMist(moved);
   CaptureOverlay(width, height, render_flags);
@@ -3241,6 +3750,10 @@ void Room3D_InitGL(bool opengl_es) {
         color = vec4(c.rgb * shade, 1.0);
         return;
       }
+      if (mode == 0 && shade < 0.0) {  // top of a block
+        color = vec4(haze, lit && shade < -1.5 ? 0.0 : 1.0);
+        return;
+      }
       vec3 light = vec3(1.0);
       // what stands outdoors brings how much it faces up instead of a shade
       bool stands = mode == 0 && shade > 1.9;
@@ -3311,6 +3824,7 @@ void Room3D_InitGL(bool opengl_es) {
   static const char kMistFs[] = CODE(
     in vec2 uv;
     uniform sampler2D depth;
+    uniform sampler2D scene;
     uniform sampler2DShadow lampMap;
     uniform vec4 lens;    // near, far, half the width and the height seen at depth 1
     uniform vec3 eye;
@@ -3371,6 +3885,8 @@ void Room3D_InitGL(bool opengl_es) {
     }
     void main() {
       float d = texture(depth, uv).r * 2.0 - 1.0;
+      // the top of what goes on outside of the room is seen as the surroundings are
+      if (texture(scene, uv).a < 0.5) d = 1.0;
       float z = 2.0 * lens.x * lens.y / (lens.x + lens.y - d * (lens.y - lens.x));
       vec2 s = (uv * 2.0 - 1.0) * lens.zw;
       // for each unit of depth
@@ -3503,6 +4019,7 @@ void Room3D_InitGL(bool opengl_es) {
   if (g_mist_prog) {
     glUseProgram(g_mist_prog);
     glUniform1i(Loc(g_mist_prog, "lampMap"), 4);
+    glUniform1i(Loc(g_mist_prog, "scene"), 1);
   }
   glUseProgram(0);
   g_gl_ready = true;
@@ -3645,6 +4162,7 @@ static void DrawMist(int w, int h, const float eye[3], float half_h, float focus
   glViewport(0, 0, IntMax(w / 3, 1), IntMax(h / 3, 1));
   glUseProgram(p);
   BindTexture(4, g_shadow_tex[2]);
+  BindTexture(1, g_scene_tex);
   BindTexture(0, g_scene_depth);
   glUniform4f(Loc(p, "lens"), kNear, kFar, half_h * w / h, half_h);
   glUniform3fv(Loc(p, "eye"), 1, eye);
@@ -3812,9 +4330,9 @@ void Room3D_Render(int drawable_width, int drawable_height,
     if (night) glUniform3f(Loc(g_prog, "ambient"), 0.62f * level, 0.60f * level, 0.70f * level);
     else glUniform3f(Loc(g_prog, "ambient"), 0.70f * level, 0.66f * level, 0.66f * level);
     glUniform1i(Loc(g_prog, "outdoor"), g_world);
+    glUniform3f(Loc(g_prog, "haze"), g_clear[0] * left, g_clear[1] * left, g_clear[2] * left);
     if (g_world) {
       glUniform3fv(Loc(g_prog, "sunDir"), 1, kWorldSun);
-      glUniform3fv(Loc(g_prog, "haze"), 1, g_clear);
       if (night) glUniform3f(Loc(g_prog, "ambient"), 0.62f, 0.66f, 0.80f), glUniform3f(Loc(g_prog, "sunColor"), 0.20f, 0.26f, 0.36f);
       else glUniform3f(Loc(g_prog, "ambient"), 0.68f, 0.70f, 0.78f), glUniform3f(Loc(g_prog, "sunColor"), 0.62f, 0.55f, 0.40f);
     }

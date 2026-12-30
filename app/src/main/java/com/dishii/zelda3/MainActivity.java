@@ -29,6 +29,7 @@ public class MainActivity extends SDLActivity {
     // activity left the foreground; tells the dismiss-recovery logic not to
     // re-show it until onStart.
     private boolean secondScreenHidden;
+    private UpdateChecker updates;
 
     private final DisplayManager.DisplayListener displayListener =
             new DisplayManager.DisplayListener() {
@@ -93,6 +94,9 @@ public class MainActivity extends SDLActivity {
             CrashLog.report(this, "second screen setup", e);
             Toast.makeText(this, "Second screen disabled: " + e, Toast.LENGTH_LONG).show();
         }
+
+        updates = new UpdateChecker(this);
+        if (savedInstanceState == null) updates.start();
 
         // Check if external storage is available
         if (isExternalStorageWritable()) {
@@ -269,7 +273,14 @@ public class MainActivity extends SDLActivity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (updates != null) updates.onResume();
+    }
+
+    @Override
     protected void onDestroy() {
+        if (updates != null) updates.stop();
         try {
             unregisterReceiver(dumpReceiver);
         } catch (IllegalArgumentException ignored) {}
