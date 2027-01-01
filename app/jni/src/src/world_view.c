@@ -9,6 +9,8 @@
 #include "sprite.h"
 #include "snes/ppu.h"
 #include "room3d.h"
+#include "oam_owner.h"
+#include <math.h>
 #include <SDL.h>
 
 enum { kWorldSize = 4096, kBlend = 56, kNumPals = 128 };
@@ -133,6 +135,42 @@ static bool IsOverEdge(int k) {
   return y - sprite_z[k] < 24 || y > 192 || x < -40 || x > 280;
 }
 
+int World_EdgePieces(EdgePiece *out, int max, uint16 *mask) {
+  int n = 0;
+  *mask = 0;
+  for (int k = 0; k < 16; k++) {
+    // only those of the room Link is in
+    if (sprite_state[k] != 9 || !IsOverEdge(k) || (sprite_x_hi[k] ^ link_x_coord >> 8) & 0xfe || (sprite_y_hi[k] ^ link_y_coord >> 8) & 0xfe) continue;
+    if (!*mask) memcpy(g_ram_copy, g_ram, sizeof(g_ram_copy));
+    int first = n, hofs = BG2HOFS_copy2, vofs = BG2VOFS_copy2;
+    BG2HOFS_copy2 = (sprite_x_lo[k] | sprite_x_hi[k] << 8) - 120;
+    BG2VOFS_copy2 = (sprite_y_lo[k] | sprite_y_hi[k] << 8) - 120;
+    int dx = (int16)(BG2HOFS_copy2 - hofs), dy = (int16)(BG2VOFS_copy2 - vofs);
+    for (int j = 0; j < 128; j++) oam_buf[j].y = 0xf0;
+    submodule_index = 1;  // it is drawn, but does nothing
+    Oam_ResetRegionBases();
+    cur_object_index = k;
+    Sprite_ExecuteSingle(k);
+    for (int j = 0; j < 128 && n < max; j++) {
+      const OamEnt *o = &oam_buf[j];
+      if (o->y == 0xf0) continue;
+      int ext = bytewise_extended_oam[j];
+      out[n++] = (EdgePiece){ o->x - (ext & 1 ? 256 : 0) + dx, o->y + dy, o->charnum | o->flags << 8, ext & 2 ? 16 : 8, k };
+    }
+    BG2HOFS_copy2 = hofs, BG2VOFS_copy2 = vofs;
+    if (n > first) *mask |= 1 << k;
+    else if (!*mask) memcpy(g_ram, g_ram_copy, sizeof(g_ram_copy));
+  }
+  if (*mask) memcpy(g_ram, g_ram_copy, sizeof(g_ram_copy));
+  return n;
+}
+
+// Well inside of where the game keeps what is alive, and of where it brings it in.
+static bool IsWithinScreen(int x, int y) {
+  x -= BG2HOFS_copy2, y -= BG2VOFS_copy2;
+  return x >= -8 && x < 264 && y >= -8 && y < 264;
+}
+
 void World_FollowFigures(void) {
   memset(g_apart, 0, sizeof(g_apart));
   if (g_dark < 0 || player_is_indoors) return;
@@ -160,8 +198,11 @@ void World_FollowFigures(void) {
     if (k >= 0 && sprite_state[k] == 8) continue;  // not ready yet
     bool was = f->active;
     f->active = k >= 0, f->apart = false;
-    f->gone = k < 0 && *loaded & bit;
+    f->gone = k < 0 && (*loaded & bit || (!submodule_index && !sprite_where_in_overworld[f->blk]));
     if (k < 0) {
+      // The game brings it back where it started. If it went away from there and is
+      // seen again somewhere else, it has to come to life in that place.
+      if (!was && !f->gone && !submodule_index && IsWithinScreen(f->x, f->y)) Overworld_LoadProximaSpriteIfAlive(f->blk);
       if (was && !f->gone && f->saved) {  // too far away
         for (k = 15; k >= 0 && sprite_state[k]; k--) {}
         if (k >= 0) FreezeFigure(a, i, k);
@@ -347,6 +388,7 @@ static const uint16 *LivePalette(const WorldArea *a) {
     }
     p[i] = head == g_cur && !g_moving ? now[i] : c;
   }
+  p[0] = now[0];  // goes with what the game adds behind everything, like at the pyramid, not with an area
   return p;
 }
 
@@ -385,23 +427,55 @@ static inline int BlendAt(int d) {
   return d < kBlend ? 128 - d * 128 / kBlend : 0;
 }
 
-// Main layer of one line, wider than the tilemap of the game, which is only
-// used in the middle and only while it holds nothing but the current area.
-static void DrawLine(Ppu *ppu, int y, PpuZbufType *z, uint16 *rgb, PpuZbufType zhi, PpuZbufType zlo) {
-  int extra = ppu->extraLeftRight, left = kPpuExtraLeftRight - extra, width = 256 + extra * 2;
+// The top right area of the map lies above the clouds, and they end in a straight line
+// where the rock of the next areas begins. Close to it they get a border of their own, in
+// puffs, and past it that rock goes on, mirrored.
+enum { kCloudX = 3584, kCloudY = 512, kCloudDeep = 40, kCloud_Left = 1, kCloud_Below = 2 };
+
+static inline bool IsNearCloudEnd(int wx, int wy) {
+  return wx >= kCloudX && wy >= 0 && wy < kCloudY && (wx < kCloudX + kCloudDeep || wy >= kCloudY - kCloudDeep);
+}
+
+// Which side the rock at a place comes from, 0 if there is none. |part| is how much of it there is, of 32.
+// At the foot of the mountain the tiles have rock of their own, which is not as pale as |r| and |b|.
+static int PastClouds(const WorldArea *a, int wx, int wy, int r, int b, int *part) {
+  static uint8 depth[512];
+  if (!a || (a->area & 0x3f) != 7 || !IsNearCloudEnd(wx, wy)) return 0;
+  if (!depth[0]) {
+    for (int i = 0; i < 512; i++)
+      depth[i] = 31.5f - 15 * fabsf(sinf(i * 0.0736f + 0.5f)) - 6 * fabsf(sinf(i * 0.171f + 1.9f));
+  }
+  int t = a->map[(wy - a->org_y) >> 3][(wx - a->org_x) >> 3] & 0x1ff;
+  bool cloud = a->area & 0x40 ? t == 0x165 || t == 0x175 || (t >= 0x1c5 && t <= 0x1cf) || (t >= 0x12b && t <= 0x12f) || (t >= 0x13b && t <= 0x13d) :
+                                t == 0x16f || t == 0x17f || t == 0x1e3 || (t >= 0x1d5 && t <= 0x1df);
+  if (!cloud && (t < 0x1d0 || t > 0x1d4 || r < 8 || b * 5 < r * 3)) return 0;
+  int dx = wx - kCloudX, dy = kCloudY - 1 - wy;
+  int left = depth[wy & 511] - dx, below = depth[wx & 511] - dy;
+  if (left <= 0 && below <= 0) return 0;
+  *part = IntMin(IntMax(left, below) * 11, 32);
+  return dx < dy ? kCloud_Left : kCloud_Below;
+}
+
+// Main layer of one line from |x0| on, seen from the screen of the game, whose
+// tilemap is only used there and only while it holds nothing but the current area.
+static void DrawGround(Ppu *ppu, int x0, int y, int width, PpuZbufType *z, uint16 *rgb, PpuZbufType zhi, PpuZbufType zlo) {
   BgLayer *bg = &ppu->bgLayer[1];
-  int wx0 = BG2HOFS_copy2 + ((int16)((bg->hScroll - BG2HOFS_copy2) << 6) >> 6) - extra;
+  int wx0 = BG2HOFS_copy2 + ((int16)((bg->hScroll - BG2HOFS_copy2) << 6) >> 6) + x0;
   int wy = BG2VOFS_copy2 + ((int16)((bg->vScroll - BG2VOFS_copy2) << 6) >> 6) + y;
   int animated = animated_tile_vram_addr - 0x2000;
   int frame = (uint16)(animated_tile_data_src - 0xa680) >> 10;
   if (frame > 2) frame = 0;
   const WorldArea *cur = &g_areas[g_cur];
+  // between two areas one above the other a color comes out the same all along the line
+  static uint16 mixed[kNumPals];
+  static uint32 mixed_id[kNumPals], id;
+  const uint16 *mixed_of = NULL, *mixed_with = NULL;
 
   for (int sx = 0; sx < width; ) {
     int wx = wx0 + sx, n = IntMin(8 - (wx & 7), width - sx);
     const WorldArea *a = World_AreaAt(wx, wy);
-    PpuZbufType *d = z + left + sx;
-    uint16 *c = rgb + left + sx;
+    PpuZbufType *d = z + sx;
+    uint16 *c = rgb + sx;
     if (!a) {
       for (int i = 0; i < n; i++)
         d[i] = 0x500, c[i] = 0;
@@ -411,7 +485,7 @@ static void DrawLine(Ppu *ppu, int y, PpuZbufType *z, uint16 *rgb, PpuZbufType z
     int lx = wx - a->org_x, ly = wy - a->org_y, size = a->tiles * 8;
     uint32 e = a->map[ly >> 3][lx >> 3];
     bool live = false;
-    if (a == cur && !g_moving && sx + n > extra && sx < extra + 256) {
+    if (a == cur && !g_moving && sx + n > -x0 && sx < 256 - x0 && y >= 0 && y <= 240) {
       e = ppu->vram[(bg->tilemapAdr + ((wx & 0x100) << 2) + ((wy & 0x100) << 3) + ((wy >> 3 & 31) << 5) + (wx >> 3 & 31)) & 0x7fff];
       live = true;
     }
@@ -438,6 +512,8 @@ static void DrawLine(Ppu *ppu, int y, PpuZbufType *z, uint16 *rgb, PpuZbufType z
       pal_h = pal_d = NULL;
     if (bv == a && !pal_h)
       pal_v = NULL;
+    if (pal_v && !pal_h && (pal != mixed_of || pal_v != mixed_with))
+      mixed_of = pal, mixed_with = pal_v, id++;
 
     for (int i = 0; i < n; i++, sx++) {
       int px = (wx & 7) + i, k = e & 0x4000 ? px : 7 - px;
@@ -447,8 +523,11 @@ static void DrawLine(Ppu *ppu, int y, PpuZbufType *z, uint16 *rgb, PpuZbufType z
       d[i] = v;
       v &= 0x7f;
       int color = pal[v];
-      if (pal_h || pal_v) {
-        int own = color, th = pal_h ? BlendAt(west ? cx + i : 511 - cx - i) : 0;
+      if (pal_v && !pal_h) {
+        if (mixed_id[v] != id) mixed_id[v] = id, mixed[v] = Mix(color, MixArea(pal, pal_v, v, color, 256), tv);
+        color = mixed[v];
+      } else if (pal_h) {
+        int own = color, th = BlendAt(west ? cx + i : 511 - cx - i);
         if (th) color = MixArea(pal, pal_h, v, own, th);
         if (pal_v) {
           int color2 = MixArea(pal, pal_v, v, own, 256);
@@ -461,7 +540,278 @@ static void DrawLine(Ppu *ppu, int y, PpuZbufType *z, uint16 *rgb, PpuZbufType z
       c[i] = color;
     }
   }
+
+  const WorldArea *a = wx0 + width > kCloudX && wy >= 0 && wy < kCloudY ? World_AreaAt(IntMax(wx0, kCloudX), wy) : NULL;
+  if (!a || (a->area & 0x3f) != 7) return;
+  int from = IntMax(kCloudX - wx0, 0), to = wy >= kCloudY - kCloudDeep ? width : IntMin(kCloudX + kCloudDeep - wx0, width);
+  PpuZbufType side_z[kCloudDeep], below_z[1024];
+  uint16 side[kCloudDeep], below[1024];
+  bool has_side = false, has_below = false;
+  for (int sx = from; sx < to && sx < 1024; sx++) {
+    int part, wx = wx0 + sx, way = PastClouds(a, wx, wy, rgb[sx] & 31, rgb[sx] >> 10 & 31, &part);
+    if (!way) continue;
+    if (way == kCloud_Left) {
+      if (!World_AreaAt(kCloudX - 1, wy)) continue;
+      if (!has_side) DrawGround(ppu, x0 + kCloudX - kCloudDeep - wx0, y, kCloudDeep, side_z, side, zhi, zlo), has_side = true;
+      int at = kCloudDeep - 1 - (wx - kCloudX);
+      rgb[sx] = Mix(rgb[sx], side[at], part * 8), z[sx] = side_z[at];
+    } else {
+      if (!World_AreaAt(wx, kCloudY)) continue;
+      if (!has_below) DrawGround(ppu, x0, y + 2 * kCloudY - 1 - 2 * wy, IntMin(width, 1024), below_z, below, zhi, zlo), has_below = true;
+      rgb[sx] = Mix(rgb[sx], below[sx], part * 8), z[sx] = below_z[sx];
+    }
+  }
 }
+
+// Pieces of those who stand still, where they are on the screen of the game.
+typedef struct SeenPiece {
+  int16 x, y;
+  const WorldPiece *from;
+  uint8 colors;  // index into g_seen_colors
+} SeenPiece;
+static SeenPiece g_seen[1024];
+static int g_num_seen;
+static uint16 g_seen_colors[16][128];
+
+// Those within a part of the screen. |all|: also the ones of the game that are drawn
+// from here because its own pieces are cut off at the edge of its screen.
+static void FindSeen(int x0, int y0, int x1, int y1, bool all) {
+  const WorldArea *a;
+  int colors = 0;
+  g_num_seen = 0;
+  for (int h = 0; (a = World_FiguresAt(h)) != NULL && colors < countof(g_seen_colors); h++) {
+    int ax = a->org_x - BG2HOFS_copy2, ay = a->org_y - BG2VOFS_copy2, size = a->tiles * 8 + 64;
+    if (ax - 64 > x1 || ay - 64 > y1 || ax + size < x0 || ay + size < y0) continue;
+    int before = g_num_seen;
+    for (int i = 0; i < a->num_pieces && g_num_seen < countof(g_seen); i++) {
+      const WorldPiece *q = &a->pieces[i];
+      const WorldFigure *f = &a->figures[q->who];
+      int x = q->x - BG2HOFS_copy2, y = q->y - BG2VOFS_copy2;
+      if ((f->active && !(all && f->apart)) || f->gone || x >= x1 || y >= y1 || x + q->size <= x0 || y + q->size <= y0) continue;
+      g_seen[g_num_seen++] = (SeenPiece){ x, y, q, colors };
+    }
+    if (g_num_seen != before) memcpy(g_seen_colors[colors++], World_SpriteColors(a), sizeof(g_seen_colors[0]));
+  }
+}
+
+// Puts them on a line of the ground, below the treetops and the like. |row| is counted as
+// the sprites are, one less than for the layers.
+static void DrawSeen(int x0, int row, int width, PpuZbufType *z, uint16 *rgb, PpuZbufType zhi, PpuZbufType zlo) {
+  for (int i = g_num_seen - 1; i >= 0; i--) {  // the first ones are in front
+    const SeenPiece *q = &g_seen[i];
+    int py = row - q->y, size = q->from->size;
+    if ((uint)py >= (uint)size) continue;
+    const uint8 *px = &q->from->px[py * 16];
+    for (int j = IntMax(0, x0 - q->x), e = IntMin(size, x0 + width - q->x); j < e; j++) {
+      int at = q->x + j - x0;
+      if (!px[j] || (z[at] & 0xff00) == (zhi & 0xff00)) continue;
+      z[at] = zlo | 1, rgb[at] = g_seen_colors[q->colors][px[j] & 0x7f];
+    }
+  }
+}
+
+// How far the rain and such were shifted when the game drew a line.
+typedef struct LineState { uint16 h, v; } LineState;
+static LineState g_lines[241];
+static bool g_zoomed;  // the flat game is being drawn from another distance
+
+static void DrawLine(Ppu *ppu, int y, PpuZbufType *z, uint16 *rgb, PpuZbufType zhi, PpuZbufType zlo) {
+  int extra = ppu->extraLeftRight, left = kPpuExtraLeftRight - extra, width = 256 + extra * 2;
+  DrawGround(ppu, -extra, y, width, z + left, rgb + left, zhi, zlo);
+  if (g_num_seen) DrawSeen(-extra, y - 1, width, z + left, rgb + left, zhi, zlo);
+  if (!g_zoomed || y < 1 || y > 240) return;
+  LineState *l = &g_lines[y];
+  l->h = ppu->bgLayer[0].hScroll, l->v = ppu->bgLayer[0].vScroll;
+}
+
+// ---------------------------------------------------------------- the flat game from further away
+
+enum { kFlatW = 816, kFlatH = 492, kHudH = 240 };
+static uint32 g_flat_px[kFlatW * kFlatH], g_hud_px[256 * kHudH];
+static uint16 g_flat_obj[kFlatW * kFlatH];
+static WorldZoomView g_view;
+static bool g_has_view;
+static float g_center_x, g_center_y;  // of the screen of the game in it
+
+// What is seen, from the corner of the screen of the game.
+static void ViewRect(const Ppu *ppu, int height, float zoom, float *x0, float *y0, float *w, float *h) {
+  *w = (256 + ppu->extraLeftRight * 2) * zoom, *h = height * zoom;
+  *x0 = 128 - *w * 0.5f, *y0 = (height - *h) * 0.5f;
+  // not past the end of the world, except for what the game itself shows of that, which goes away by and by
+  float keep = zoom < 1 ? 1 : fmaxf(0, 1 - (zoom - 1) * 2);
+  float *at[2] = { x0, y0 }, size[2] = { *w, *h }, base[2] = { BG2HOFS_copy2, BG2VOFS_copy2 + 1 };
+  for (int i = 0; i < 2; i++) {
+    float from = base[i] + *at[i], past = from + size[i] - kWorldSize, more = size[i] * (1 - 1 / zoom) * 0.5f;
+    if (from < 0) *at[i] += fmaxf(0, -from - fmaxf(0, -from - more) * keep);
+    else if (past > 0) *at[i] -= fmaxf(0, past - fmaxf(0, past - more) * keep);
+  }
+}
+
+// The sprites of the game, the first ones in front.
+static void DrawObjects(const Ppu *ppu, int bx, int by, int w, int h) {
+  static const uint8 kSizes[8][2] = { {8, 16}, {8, 32}, {8, 64}, {16, 32}, {16, 64}, {32, 64}, {16, 32}, {16, 32} };
+  memset(g_flat_obj, 0, sizeof(uint16) * kFlatW * h);
+  if (!(ppu->screenEnabled[0] & 16)) return;
+  for (int i = 0; i < 128; i++) {
+    int pos = ppu->oam[i * 2], e = ppu->oam[i * 2 + 1], ext = ppu->oam[0x100 + (i >> 3)] >> (i & 7) * 2;
+    int x = (pos & 0xff) + (ext & 1) * 256, y = pos >> 8, size = kSizes[ppu->objSize][ext >> 1 & 1];
+    int slot = g_oam_owners.who[i] - kOwner_Sprite;
+    if (y == 0xf0 || (slot >= 0 && slot < 16 && World_IsApart(slot))) continue;
+    if (x >= 256 + ppu->extraLeftRight) x -= 512;
+    if (y > 0xf0) y -= 256;
+    int adr = e & 0x100 ? ppu->objTileAdr2 : ppu->objTileAdr1;
+    int v = 0x80 + ((e & 0xe00) >> 9) * 16 + (((e >> 12 & 3) * 4 + 2) << 12) + (e & 0x800 ? 0x400 : 0x600);
+    for (int py = IntMax(0, by - y), ye = IntMin(size, by + h - y); py < ye; py++) {
+      int sy = e & 0x8000 ? size - 1 - py : py;
+      uint16 *d = &g_flat_obj[(y + py - by) * kFlatW + x - bx];
+      for (int px = IntMax(0, bx - x), xe = IntMin(size, bx + w - x); px < xe; px++) {
+        if (d[px]) continue;
+        int sx = e & 0x4000 ? size - 1 - px : px;
+        int t = ((e >> 4 & 15) + (sy >> 3) & 15) << 4 | ((e & 15) + (sx >> 3) & 15);
+        const uint16 *src = &ppu->vram[(adr + t * 16 + (sy & 7)) & 0x7fff];
+        uint32 bits = (src[0] | (uint32)src[8] << 16) >> (7 - (sx & 7));
+        int p = (bits & 1) | (bits >> 7 & 2) | (bits >> 14 & 4) | (bits >> 21 & 8);
+        if (p) d[px] = v + p;
+      }
+    }
+  }
+}
+
+// Rain, fog and the tops of the woods, which repeat.
+static void DrawOverlay(const Ppu *ppu, int x, int y, int w, PpuZbufType *z) {
+  const BgLayer *bg = &ppu->bgLayer[0];
+  int map = bg->tilemapAdr + ((y >> 3 & 31) << 5) + (y & 0x100 && bg->tilemapHigher ? bg->tilemapWider ? 0x800 : 0x400 : 0);
+  for (int i = 0; i < w; ) {
+    int wx = x + i, n = IntMin(8 - (wx & 7), w - i);
+    int e = ppu->vram[(map + (wx >> 3 & 31) + (wx & 0x100 && bg->tilemapWider ? 0x400 : 0)) & 0x7fff];
+    const uint16 *src = &ppu->vram[(bg->tileAdr + (e & 0x3ff) * 16 + (e & 0x8000 ? 7 - (y & 7) : y & 7)) & 0x7fff];
+    uint32 plane = src[0] | (uint32)src[8] << 16;
+    int v = (e & 0x2000 ? 0xc000 : 0x8000) + (e >> 10 & 7) * 16;
+    if (!plane) memset(z + i, 0, n * sizeof(*z));
+    else for (int j = 0; j < n; j++) {
+      uint32 bits = plane >> (e & 0x4000 ? (wx & 7) + j : 7 - (wx & 7) - j);
+      int p = (bits & 1) | (bits >> 7 & 2) | (bits >> 14 & 4) | (bits >> 21 & 8);
+      z[i + j] = p ? v + p : 0;
+    }
+    i += n;
+  }
+}
+
+static uint8 g_bright[2][64];  // by level of a color, and the same where two layers are mixed
+
+// Hearts, texts and the menu stay as large as they are.
+static void DrawHud(const Ppu *ppu, int height) {
+  const BgLayer *bg = &ppu->bgLayer[2];
+  memset(g_hud_px, 0, sizeof(g_hud_px));
+  if (!(ppu->screenEnabled[0] & 4) || ppu->forcedBlank) return;
+  for (int r = 0; r < height; r++) {
+    int y = bg->vScroll + r + 1;
+    for (int c = 0; c < 256; c++) {
+      int x = bg->hScroll + c;
+      int map = (y >> 3 & 31) * 32 + (x >> 3 & 31) + (x & 0x100 && bg->tilemapWider ? 0x400 : 0) +
+                (y & 0x100 && bg->tilemapHigher ? bg->tilemapWider ? 0x800 : 0x400 : 0);
+      int e = ppu->vram[(bg->tilemapAdr + map) & 0x7fff];
+      if (!(e & 0x2000)) continue;  // behind everything
+      int w = ppu->vram[(bg->tileAdr + (e & 0x3ff) * 8 + (e & 0x8000 ? 7 - (y & 7) : y & 7)) & 0x7fff] >> (e & 0x4000 ? x & 7 : 7 - (x & 7));
+      int p = (w & 1) | (w >> 7 & 2);
+      if (!p) continue;
+      int color = ppu->cgram[(e >> 10 & 7) * 4 + p];
+      g_hud_px[r * 256 + c] = 0xff000000 | g_bright[0][color & 31] << 16 | g_bright[0][color >> 5 & 31] << 8 | g_bright[0][color >> 10 & 31];
+    }
+  }
+}
+
+static void SetBrightness(const Ppu *ppu) {
+  // doors: as in the 3d view the picture fades, the circle of the game is for its own screen
+  int level = (main_module_index == 15 || main_module_index == 16) && ppu->screenWindowed[0] & 2 && ppu->windowsel & 0x20 ? IntMin(spotlight_var1, 126) : 126;
+  for (int i = 0; i < 64; i++) {
+    g_bright[0][i] = ppu->brightnessMult[IntMin(i, 62)] * level / 126;
+    g_bright[1][i] = (ppu->halfColor ? ppu->brightnessMultHalf[i] : ppu->brightnessMult[IntMin(i, 62)]) * level / 126;
+  }
+}
+
+// The same as the ppu does, for a larger piece of the world.
+static void DrawFlat(Ppu *ppu, int height, float zoom) {
+  float x0, y0, vw, vh;
+  ViewRect(ppu, height, zoom, &x0, &y0, &vw, &vh);
+  int bx = (int)floorf(x0) - 1, by = (int)floorf(y0) - 1;  // and one more around, to blend with
+  int w = IntMin((int)ceilf(x0 + vw) + 1 - bx, kFlatW), h = IntMin((int)ceilf(y0 + vh) + 1 - by, kFlatH);
+  g_view.width = w, g_view.height = h;
+  g_view.x0 = x0 - bx, g_view.y0 = y0 - by, g_view.x1 = g_view.x0 + vw, g_view.y1 = g_view.y0 + vh;
+  g_center_x = 128 - bx, g_center_y = height * 0.5f - by;
+  if (ppu->forcedBlank) {
+    memset(g_flat_px, 0, sizeof(g_flat_px));
+    return;
+  }
+  FindSeen(bx, by, bx + w, by + h, true);
+  DrawObjects(ppu, bx, by, w, h);
+  int mosaic = ppu->mosaicEnabled & 2 ? IntMax(ppu->mosaicSize, 1) : 1;
+  bool over = ppu->screenEnabled[0] & 1;
+  bool sub = ppu->preventMathMode != 3 && ppu->addSubscreen && ppu->mathEnabled && ppu->screenEnabled[1] & 1;
+  int fixed = ppu->fixedColorR | ppu->fixedColorG << 5 | ppu->fixedColorB << 10;
+  int clip = ppu->clipMode & 1 ? 0 : 31, math = ppu->preventMathMode & 1 ? 0 : ppu->mathEnabled;  // no window
+  for (int r = 0; r < h; r++) {
+    static PpuZbufType z[kFlatW], o[kFlatW];
+    static uint16 rgb[kFlatW];
+    int row = r + by, line = IntMin(IntMax(row + 1, 1), height);
+    uint32 *dst = &g_flat_px[r * kFlatW];
+    if (ppu->screenEnabled[0] & 2) {
+      int m = row - (row % mosaic + mosaic) % mosaic;
+      DrawGround(ppu, bx, m + 1, w, z, rgb, 0xb100, 0x7100);
+      DrawSeen(bx, m, w, z, rgb, 0xb100, 0x7100);
+      if (mosaic > 1)
+        for (int i = w - 1, j; i >= 0; i--) j = IntMax(i - ((i + bx) % mosaic + mosaic) % mosaic, 0), z[i] = z[j], rgb[i] = rgb[j];
+    } else {
+      for (int i = 0; i < w; i++) z[i] = 0x500, rgb[i] = ppu->cgram[0];
+    }
+    if (over | sub) DrawOverlay(ppu, g_lines[line].h + bx, g_lines[line].v + row + 1, w, o);
+    const uint16 *obj = &g_flat_obj[r * kFlatW];
+    for (int i = 0; i < w; i++) {
+      int v = z[i], color = rgb[i];
+      if (over && o[i] > v) v = o[i], color = ppu->cgram[v & 0xff];
+      if (obj[i] > v) v = obj[i], color = ppu->cgram[v & 0xff];
+      int cr = color & clip, cg = color >> 5 & clip, cb = color >> 10 & clip;
+      const uint8 *map = g_bright[0];
+      if (math >> (v >> 8 & 15) & 1) {
+        int c2 = fixed;
+        if (!ppu->addSubscreen) map = g_bright[1];
+        else if (sub && o[i]) c2 = ppu->cgram[o[i] & 0xff], map = g_bright[1];
+        int r2 = c2 & 31, g2 = c2 >> 5 & 31, b2 = c2 >> 10 & 31;
+        if (ppu->subtractColor) cr = IntMax(cr - r2, 0), cg = IntMax(cg - g2, 0), cb = IntMax(cb - b2, 0);
+        else cr += r2, cg += g2, cb += b2;
+      }
+      dst[i] = map[cb] | map[cg] << 8 | map[cr] << 16;
+    }
+  }
+}
+
+// After the lines of a frame: the larger picture, if that is what is wanted.
+void World_EndFrame(Ppu *ppu, uint32 render_flags) {
+  int height = render_flags & kPpuRenderFlags_Height240 ? 240 : 224;
+  bool had = g_has_view;
+  float zoom = Room3D_FlatZoom();
+  g_has_view = false;
+  Room3D_StepFlatZoom(g_wide, !ppu->brightness || ppu->forcedBlank || player_is_indoors);
+  if (zoom == 1 || Room3D_IsOn()) return;
+  SetBrightness(ppu);
+  DrawHud(ppu, height);
+  if (g_zoomed) {
+    DrawFlat(ppu, height, zoom);
+  } else {
+    // something begins that has no world around it: the last picture of that comes closer
+    if (!had || !ppu->brightness || ppu->forcedBlank || player_is_indoors || ppu->mode != 1) return;
+    float cx = (g_view.x0 + g_view.x1) * 0.5f, cy = (g_view.y0 + g_view.y1) * 0.5f;
+    cx += (g_center_x - cx) * 0.3f, cy += (g_center_y - cy) * 0.3f;
+    float vw = (256 + ppu->extraLeftRight * 2) * zoom * 0.5f, vh = height * zoom * 0.5f;
+    g_view.x0 = cx - vw, g_view.x1 = cx + vw, g_view.y0 = cy - vh, g_view.y1 = cy + vh;
+  }
+  g_view.px = g_flat_px, g_view.stride = kFlatW, g_view.max_height = kFlatH;
+  g_view.hud = g_hud_px, g_view.hud_height = kHudH;
+  g_view.screen_width = 256 + ppu->extraLeftRight * 2, g_view.screen_height = height;
+  g_has_view = true;
+}
+
+const WorldZoomView *World_ZoomView(void) { return g_has_view ? &g_view : NULL; }
 
 // ---------------------------------------------------------------- heights
 
@@ -502,7 +852,7 @@ static bool IsCastle(int area, int t) {
 // on, the edges of the big trees, and round bushes.
 static int WoodsKind(int t) {
   static const uint16 kTree[] = { 0x108, 0x15a, 0x15b, 0x16a, 0x16b, 0x17a, 0x17b, 0x145, 0x146, 0x147, 0x155 };
-  static const uint16 kBush[] = { 0x106, 0x144, 0x116, 0x126, 0x136, 0x137, 0x118, 0x171, 0x152, 0x14b, 0x162, 0x163, 0x109, 0x119 };
+  static const uint16 kBush[] = { 0x106, 0x144, 0x116, 0x126, 0x136, 0x137, 0x118, 0x171, 0x142, 0x143, 0x152, 0x14b, 0x162, 0x163, 0x109, 0x119 };
   for (int i = 0; i < countof(kTree); i++) if (kTree[i] == t) return kWorldTree;
   for (int i = 0; i < countof(kBush); i++) if (kBush[i] == t) return kWorldRock;
   return 0;
@@ -542,6 +892,8 @@ static int LandmarkKind(int t, int head, bool solid) {
   } else if (head == 0x13 && (solid || t == 0x10c || t == 0x11c)) {  // and its steps
     for (int i = 0; i < countof(kGraves); i++) if (kGraves[i] == t) return -1;
     return kWorldHouse;
+  } else if (head == 3 && (t == 0x10a || t == 0x11a || t == 0x12a || t == 0x13a || t == 0x11b || t == 0x12e)) {
+    return kWorldBlock;  // the tower, with the tops of its turrets and its stairs
   }
   return -1;
 }
@@ -564,6 +916,11 @@ static bool IsDeepRock(int t, int head) {
                               t == 0x168 || t == 0x169 || t == 0x178 || t == 0x179);
 }
 
+// The rock below the ledges of the mountain, where there is a cave.
+static bool IsLedgeFoot(int t, int head) {
+  return IsMountain(head) && ((t >= 0x107 && t <= 0x109) || (t >= 0x117 && t <= 0x119) || t == 0x122);
+}
+
 // Slope of a cliff tile to the right and down, in heights of a tile. Returns
 // 0: plain ground, 1: part of a cliff, 2: unknown, follows what is around.
 static int TileSlope(uint16 e, int head, float *gx, float *gy) {
@@ -578,7 +935,7 @@ static int TileSlope(uint16 e, int head, float *gx, float *gy) {
   else if (t == 0x80 || t == 0x81 || t == 0x90 || t == 0x91 || t == 0x4c) y = 1;  // back
   else if (t == 0x44 || t == 0x45 || t == 0x54 || t == 0x55) x = -0.8f, y = 0.8f;
   else if (t == 0x46 || t == 0x56 || t == 0x4d) x = -0.4f, y = 0.4f;
-  else if (IsDeepRock(t, head & 63)) y = -1;
+  else if (IsDeepRock(t, head & 63) || IsLedgeFoot(t, head & 63)) y = -1;
   else if (IsCastle(head, t)) kind = IsCastleWall(t, &x, &y);
   else if (t == 0x47 || t == 0x57 || t == 0x48 || t == 0x58 || t == 0x5e || t == 0x5f || t == 0x6e || t == 0x6f ||
            t == 0x67 || t == 0x68 || t == 0x77 || t == 0x4a || t == 0x4b || t == 0x7e || t == 0x7f || t == 0x9a ||
@@ -686,7 +1043,14 @@ static void FindSeams(int world, const uint8 *kind) {
         }
         // not across the corner where four areas meet
         if (best && k >> 6 == end >> 6 && n < kMaxSeams)
-          g_seams[world][n++] = (WorldSeam){ across, best, line, k, end + 1 };
+        {
+          bool held = true;  // a cliff whose other edge fits; its tiles repeat every two
+          for (int m = k - 3; m < k; m++) {
+            int i = first + m * along;
+            held &= a[m] && a[m] == b[m] && grid[i] == grid[i + 2 * over];
+          }
+          g_seams[world][n++] = (WorldSeam){ across, best, line, k, end + 1, held };
+        }
         k = end + abs(best);
       }
     }
@@ -704,6 +1068,25 @@ const WorldSeam *World_Seams(int *count) {
 static bool GoesOn(const uint16 *grid, const uint8 *kind, const float *gx, const float *gy, int i, int j) {
   if (kind[i] == 1 && kind[j] == 1) return gx[i] == gx[j] && gy[i] == gy[j];
   return g_tile_attr[grid[i] & 0x1ff] == 8 && g_tile_attr[grid[j] & 0x1ff] == 8;
+}
+
+// Where two areas don't fit together some tiles are drawn as others that are near. Nothing but the drawing changes.
+// East of the village the river is four tiles wider above the line between two areas than below it, and the
+// cliff beside it ends there as if cut. Farther up it gets narrow by as much, little by little: that is
+// drawn here once more. Below the line, where nobody gets to: above it Link can swim.
+// The others are cliffs whose edge the map leaves out because of the trees in front of it.
+bool World_MendedFrom(int dark, int tx, int ty, int *from_x, int *from_y) {
+  static const struct { uint8 worlds; uint16 x0, x1, y0, y1, row; } kEdges[] = {
+    {1, 134, 137, 248, 256, 242}, {3, 182, 184, 246, 256, 244}, {3, 274, 275, 128, 136, 134}, {3, 301, 302, 128, 136, 134},
+  };
+  for (int i = 0; i < countof(kEdges); i++) {
+    if (!(kEdges[i].worlds >> dark & 1) || tx < kEdges[i].x0 || tx >= kEdges[i].x1 || ty < kEdges[i].y0 || ty >= kEdges[i].y1) continue;
+    *from_x = tx, *from_y = kEdges[i].row + (ty & 1);  // they repeat every two rows
+    return true;
+  }
+  if (dark || tx < 126 || tx >= 137 || ty < 256 || ty >= 260) return false;
+  *from_x = tx + 4, *from_y = ty - 18;
+  return true;
 }
 
 static void SolveHeights(int world, Level *lv, int count, float *mem) {
@@ -837,6 +1220,9 @@ static int SDLCALL HeightThread(void *unused) {
     float *m = malloc(6 * n * n * sizeof(float));
     lv[count] = (Level){ n, m, m + n * n, m + 2 * n * n, m + 3 * n * n, m + 4 * n * n, m + 5 * n * n };
   }
+  for (int w = 0, fx, fy; w < 2; w++)
+    for (int i = 0; i < kW * kW; i++)
+      if (World_MendedFrom(w, i % kW, i / kW, &fx, &fy)) g_grid[w][i] = g_grid[w][fy * kW + fx];
   for (int w = 0; w < 2; w++)
     SolveHeights(w, lv, count, mem);
   for (int i = 0; i < count; i++) free(lv[i].x);
@@ -885,6 +1271,12 @@ uint16 World_Tile(int tx, int ty, int *head) {
   return a->map[ty - a->org_y / 8][tx - a->org_x / 8];
 }
 
+// Whether a tile belongs to the walls and gates of the castle.
+bool World_IsCastle(int tx, int ty) {
+  int head = 0, e = World_Tile(tx, ty, &head);
+  return e != 0xffff && IsCastle(head | (g_dark & 0x40), e & 0x1ff);
+}
+
 int World_ObjectKind(uint16 e, int head) {
   int t = e & 0x1ff, at = GetMap8toTileAttr()[t];
   if (t < 0x40) return kWorldTree;
@@ -895,10 +1287,11 @@ int World_ObjectKind(uint16 e, int head) {
   }
   if (t < 0x180) {
     if ((head & 63) == 0) return g_dark > 0 ? SkullWoodsKind(t) : WoodsKind(t);
+    if (g_dark > 0 && IsMountain(head & 63) && (t == 0x165 || t == 0x175)) return 0;  // the clouds below the mountain
     int landmark = g_dark > 0 ? -1 : LandmarkKind(t, head & 63, at || e & 0x2000);
     if (landmark >= 0) return landmark;
     if (g_dark > 0 && ((head & 63) == 0x18 || (head & 63) == 0x22) && IsRuin(t)) return kWorldHouse;
-    if (IsDeepRock(t, head) || IsCastle(head | (g_dark & 0x40), t) || at == 0x22 || at == 0x29) return 0;
+    if (IsDeepRock(t, head) || IsLedgeFoot(t, head) || IsCastle(head | (g_dark & 0x40), t) || at == 0x22 || at == 0x29) return 0;
     return at || e & 0x2000 ? kWorldBlock : 0;
   }
   if (t < 0x1c0) {
@@ -963,18 +1356,37 @@ void World_DrawTile(uint8 *px, int stride, int tx, int ty, uint16 e, const uint8
       memcpy(d, rgb[(bits & 1) | (bits >> 7 & 2) | (bits >> 14 & 4) | (bits >> 21 & 8)], 4);
     }
   }
+
+  if ((a->area & 0x3f) != 7 || !IsNearCloudEnd(tx * 8, ty * 8)) return;
+  uint8 rock[2][8 * 8 * 4];
+  bool has[2] = { false, false };
+  for (int i = 0; i < 64; i++) {
+    uint8 *d = px + (i >> 3) * stride + (i & 7) * 4;
+    int part, wx = tx * 8 + (i & 7), wy = ty * 8 + (i >> 3), way = PastClouds(a, wx, wy, d[0] >> 3, d[2] >> 3, &part);
+    if (!way) continue;
+    bool below = way == kCloud_Below;
+    int mx = below ? tx : kCloudX / 8 * 2 - 1 - tx, my = below ? kCloudY / 8 * 2 - 1 - ty : ty;
+    if (!World_AreaAt(mx * 8, my * 8)) continue;
+    if (!has[below]) {
+      int head;
+      World_DrawTile(rock[below], 32, mx, my, World_Tile(mx, my, &head), lut), has[below] = true;
+    }
+    const uint8 *s = &rock[below][below ? (7 - (i >> 3)) * 32 + (i & 7) * 4 : (i >> 3) * 32 + (7 - (i & 7)) * 4];
+    for (int k = 0; k < 4; k++) d[k] += (s[k] - d[k]) * part / 32;
+  }
 }
 
 bool World_BeginFrame(Ppu *ppu) {
   g_ppu_world_line = NULL;
-  g_wide = false;
+  g_wide = g_zoomed = false;
+  g_num_seen = 0;
   g_frame++;
   PrepareHeights();
   if (player_is_indoors) ForgetFigures();
   int mod = main_module_index == 14 ? saved_module_for_menu : main_module_index;
-  int sub = main_module_index == 9 ? submodule_index : 0;
+  int sub = main_module_index == 9 && !Room3D_IsAcross() ? submodule_index : 0;
   bool fallen = mod == 18 && Room3D_IsLit();  // stays there while Link has fallen
-  if (!(mod == 9 || mod == 15 || mod == 16 || fallen) || player_is_indoors || overworld_screen_index >= 0x80 ||
+  if (!(mod == 9 || mod == 15 || mod == 16 || fallen || Room3D_IsAcross()) || player_is_indoors || overworld_screen_index >= 0x80 ||
       ppu->mode != 1 || (main_module_index == 14 && submodule_index == 7 && overworld_map_state >= 4) ||
       (sub > 22 && sub != 42 && sub != 43 && sub != 45 && sub != 47))
     return false;
@@ -990,14 +1402,22 @@ bool World_BeginFrame(Ppu *ppu) {
   // what can be seen has to be there, the rest around comes one at a time
   int budget = 1;
   uint64 visible = 1ull << g_cur;
+  float more = Room3D_SeenZoom() - 1, x0, y0, vw, vh;
+  g_zoomed = Room3D_FlatZoom() != 1;
+  if (g_zoomed) ViewRect(ppu, 240, Room3D_FlatZoom(), &x0, &y0, &vw, &vh);
   for (int ring = 0; ring < 2; ring++) {
-    int mx = ring ? 400 : ppu->extraLeftRight + 8, my = ring ? 300 : 8;
-    for (int k = 0; k < 9; k++) {
-      int x = BG2HOFS_copy2 + (k % 3 == 0 ? -mx : k % 3 == 1 ? 128 : 256 + mx);
-      int y = BG2VOFS_copy2 + (k / 3 == 0 ? -my : k / 3 == 1 ? 112 : 224 + my);
+    int mx = ring ? 400 + 250 * more : ppu->extraLeftRight + 8, my = ring ? 300 + 200 * more : 8;
+    int nx = ring && more > 0 ? 5 : 3, ny = nx;  // no area may slip through between two of them
+    for (int k = 0; k < nx * ny; k++) {
+      int x = BG2HOFS_copy2 - mx + (256 + 2 * mx) * (k % nx) / (nx - 1);
+      int y = BG2VOFS_copy2 - my + (224 + 2 * my) * (k / nx) / (ny - 1);
+      if (!ring && g_zoomed && more > 0) {
+        x = BG2HOFS_copy2 + (int)(x0 - 4 + (vw + 8) * (k % nx) / (nx - 1));
+        y = BG2VOFS_copy2 + (int)(y0 - 4 + (vh + 8) * (k / nx) / (ny - 1));
+      }
       if ((x | y) < 0 || x >= kWorldSize || y >= kWorldSize) continue;
       int head = GetOverworldAreaHead((y >> 9) * 8 + (x >> 9));
-      if (!ring) visible |= 1ull << head;
+      if (!ring || more > 0) visible |= 1ull << head;
       // one that was left behind is as new once out of sight, as in the game
       bool reset = ring && g_areas[head].touched && !(visible >> head & 1);
       if (!(IsStale(head) || reset) || (ring && budget-- <= 0)) continue;
@@ -1005,6 +1425,7 @@ bool World_BeginFrame(Ppu *ppu) {
     }
   }
   if (!fallen) World_FollowFigures();
+  if (!Room3D_IsOn()) FindSeen(-ppu->extraLeftRight, 0, 256 + ppu->extraLeftRight, 240, false);
   g_ppu_world_line = &DrawLine;
   g_wide = true;
   return true;

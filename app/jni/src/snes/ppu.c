@@ -621,6 +621,14 @@ static void PpuDrawSprites(Ppu *ppu, uint y, uint sub, bool clear_backdrop) {
   }
 }
 
+// The map of the story is half as wide as the field it lies in. A wide screen sees
+// past its edges: there the clouds of the border go on, mirrored.
+static bool g_ppu_mode7_mirror;
+
+void PpuSetMode7Mirror(bool enable) {
+  g_ppu_mode7_mirror = enable;
+}
+
 // Assumes it's drawn on an empty backdrop
 static void PpuDrawBackground_mode7(Ppu *ppu, uint y, bool sub, PpuZbufType z) {
   int layer = 0;
@@ -678,14 +686,17 @@ static void PpuDrawBackground_mode7(Ppu *ppu, uint y, bool sub, PpuZbufType z) {
       } while (xpos += dx * w, ypos += dy * w, dstz += w, w = ppu->mosaicSize, dstz_end - dstz != 0);
     } else {
       do {
-        if ((uint32)(xpos | ypos) > outside_value) {
+        uint32 xmap = xpos;
+        if (g_ppu_mode7_mirror)
+          xmap = (xpos & 0x20000 ? ~xpos : xpos) & 0x3ffff;
+        if ((uint32)(xmap | ypos) > outside_value) {
           if (!char_fill)
             continue;
           tile = 0;
         } else {
-          tile = ppu->vram[(ypos >> 11 & 0x7f) * 128 + (xpos >> 11 & 0x7f)] & 0xff;
+          tile = ppu->vram[(ypos >> 11 & 0x7f) * 128 + (xmap >> 11 & 0x7f)] & 0xff;
         }
-        uint8 pixel = ppu->vram[tile * 64 + (ypos >> 8 & 7) * 8 + (xpos >> 8 & 7)] >> 8;
+        uint8 pixel = ppu->vram[tile * 64 + (ypos >> 8 & 7) * 8 + (xmap >> 8 & 7)] >> 8;
         if (pixel)
           dstz[0] = pixel + z;
       } while (xpos += dx, ypos += dy, ++dstz != dstz_end);
@@ -729,6 +740,7 @@ static void PpuDrawMode7Upsampled(Ppu *ppu, uint y) {
     for (int i = 0; i < 4; i++)
       m0v[i] = 4096.0f / FloatInterpolate((int)y + kInterpolateOffsets[i], 0, 223, ppu->mode7PerspectiveLow, ppu->mode7PerspectiveHigh);
   }
+  uint32 mirror = g_ppu_mode7_mirror ? 0x80000000 : 0;
   size_t pitch = ppu->renderPitch;
   uint8 *render_buffer_ptr = &ppu->renderBuffer[(y - 1) * 4 * pitch];
   uint8 *dst_start = render_buffer_ptr + (ppu->extraLeftRight - ppu->extraLeftCur) * 16;
@@ -741,7 +753,7 @@ static void PpuDrawMode7Upsampled(Ppu *ppu, uint y) {
     uint32 xpos = m0 * clippedH + m1 * (clippedV + y) + (xCenter << 20), xcur;
     uint32 ypos = m2 * clippedH + m3 * (clippedV + y) + (yCenter << 20), ycur;
 
-    uint32 tile, pixel;
+    uint32 tile, pixel, xmap;
     xpos -= (m0 + m1) >> 1;
     ypos -= (m2 + m3) >> 1;
     xcur = (xpos << 2) + j * m1;
@@ -754,9 +766,10 @@ static void PpuDrawMode7Upsampled(Ppu *ppu, uint y) {
     uint8 *dst_end = dst_curline + draw_width * 16;
 
 #define DRAW_PIXEL(mode) \
-    tile = ppu->vram[(ycur >> 25 & 0x7f) * 128 + (xcur >> 25 & 0x7f)] & 0xff;  \
-    pixel = ppu->vram[tile * 64 + (ycur >> 22 & 7) * 8 + (xcur >> 22 & 7)] >> 8; \
-    pixel = (xcur & 0x80000000) ? 0 : pixel; \
+    xmap = (xcur & mirror) ? ~xcur : xcur; \
+    tile = ppu->vram[(ycur >> 25 & 0x7f) * 128 + (xmap >> 25 & 0x7f)] & 0xff;  \
+    pixel = ppu->vram[tile * 64 + (ycur >> 22 & 7) * 8 + (xmap >> 22 & 7)] >> 8; \
+    pixel = (xmap & 0x80000000) ? 0 : pixel; \
     *(uint32*)dst = (mode ? (ppu->colorMapRgb[pixel] & 0xfefefe) >> 1 : ppu->colorMapRgb[pixel]); \
     xcur += m0, ycur += m2, dst += 4;
 

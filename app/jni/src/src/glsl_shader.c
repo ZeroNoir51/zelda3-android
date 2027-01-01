@@ -243,7 +243,7 @@ static bool GlslPass_Compile(GlslPass *p, uint type, const uint8 *data, size_t s
   static const char kVertexPrefix[] =   "#define VERTEX\n#define PARAMETER_UNIFORM\n";
   static const char kFragmentPrefixCore[] = "#define FRAGMENT\n#define PARAMETER_UNIFORM\n";
   static const char kFragmentPrefixEs[] = "#define FRAGMENT\n#define PARAMETER_UNIFORM\n" \
-					"precision mediump float;";
+					"precision mediump float;\n";
   const GLchar *strings[3];
   GLint lengths[3];
   char buffer[256];
@@ -601,7 +601,7 @@ void GlslShader_Render(GlslShader *gs, GlTextureWithSize *tex, int viewport_x, i
       } else {
         glTexImage2D(GL_TEXTURE_2D, 0, p->float_framebuffer ? GL_RGBA32F : GL_RGBA,
                      p->width, p->height, 0, GL_RGBA,
-                     p->float_framebuffer ? GL_FLOAT : GL_UNSIGNED_INT_8_8_8_8, NULL);
+                     p->float_framebuffer ? GL_FLOAT : GL_UNSIGNED_BYTE, NULL);  // the only one OpenGL ES takes
       }
       glViewport(0, 0, p->width, p->height);
       glBindFramebuffer(GL_FRAMEBUFFER, p->gl_fbo);

@@ -427,6 +427,7 @@ static volatile int g_pending_equip_slot;
 static volatile int g_pending_assign_x_slot;
 static volatile int g_pending_widescreen = -1;
 static volatile int g_pending_crt_filter = -1;
+static volatile int g_pending_perf = -1;
 static volatile int g_pending_room3d = -1;
 static volatile int g_pending_hide_hud = -1;
 static volatile int g_pending_controls_set;
@@ -478,6 +479,13 @@ bool SS_IsCrtFilter(void) {
   int pending = g_pending_crt_filter;
   if (pending >= 0) return pending != 0;
   return g_config.crt_filter;
+}
+
+void SS_SetPerf(bool on) { g_pending_perf = on ? 1 : 0; }
+
+bool SS_IsPerf(void) {
+  int pending = g_pending_perf;
+  return pending >= 0 ? pending != 0 : g_config.display_perf;
 }
 
 void SS_SetHudHidden(bool hide) { g_pending_hide_hud = hide ? 1 : 0; }
@@ -611,6 +619,11 @@ void SecondScreen_RunFrameHook(void) {
   if (crt >= 0) {
     g_pending_crt_filter = -1;
     g_config.crt_filter = crt != 0;  // the renderer picks it up on the next frame
+  }
+  int perf = g_pending_perf;
+  if (perf >= 0) {
+    g_pending_perf = -1;
+    g_config.display_perf = perf != 0;
   }
   int hh = g_pending_hide_hud;
   if (hh >= 0) {

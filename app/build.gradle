@@ -15,8 +15,8 @@ android {
         }
         minSdkVersion 16
         targetSdkVersion 31
-        versionCode 7
-        versionName "2.0-2DHD-test-7"
+        versionCode 38
+        versionName "2.0-2DHD-test-8-prueba64"
         // the tag this build is published under; the app looks for later ones
         buildConfigField "String", "RELEASE_TAG", '"2DHD-test-7"'
         buildConfigField "long", "BUILD_TIME", "${System.currentTimeMillis()}L"

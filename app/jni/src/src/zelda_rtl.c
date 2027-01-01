@@ -157,6 +157,8 @@ static void ConfigurePpuSideSpace(bool whole_world) {
       (mod == 6 || mod == 8 || mod == 10 || mod == 15 || mod == 16 || mod == 17 ||
        mod == 18 || mod == 19 || mod == 21 || mod == 22 || mod == 23))
     mod = player_is_indoors ? 7 : 9;
+  if (mod == 25 && player_is_indoors)
+    mod = 7;  // on the way to the Triforce
   if (whole_world) {
     extra_left = kPpuExtraLeftRight, extra_right = kPpuExtraLeftRight;
     extra_bottom = 16;
@@ -181,14 +183,14 @@ static void ConfigurePpuSideSpace(bool whole_world) {
 
     int qy = quadrant_fullsize_y >> 1;
     extra_bottom = IntMax(room_bounds_y.v[qy + 2] - BG2VOFS_copy2, 0);
-  } else if (mod == 20 || mod == 0 || mod == 1) {
+  } else if (mod == 20 || mod == 0 || mod == 1 || mod == 26) {
     extra_left = kPpuExtraLeftRight, extra_right = kPpuExtraLeftRight;
     extra_bottom = 16;
   }
   PpuSetExtraSideSpace(g_zenv.ppu, extra_left, extra_right, extra_bottom);
 }
 
-void ZeldaDrawPpuFrame(uint8 *pixel_buffer, size_t pitch, uint32 render_flags) {
+static void DrawPpuLines(uint8 *pixel_buffer, size_t pitch, uint32 render_flags) {
   SimpleHdma hdma_chans[2];
 
   PpuBeginDrawing(g_zenv.ppu, pixel_buffer, pitch, render_flags);
@@ -209,6 +211,8 @@ void ZeldaDrawPpuFrame(uint8 *pixel_buffer, size_t pitch, uint32 render_flags) {
     else
       PpuSetMode7PerspectiveCorrection(g_zenv.ppu, 0, 0);
   }
+
+  PpuSetMode7Mirror(main_module_index == 20 && g_zenv.ppu->mode == 7);
 
   bool whole_world = World_BeginFrame(g_zenv.ppu);
   if (g_zenv.ppu->extraLeftRight != 0 || render_flags & kPpuRenderFlags_Height240)
@@ -234,6 +238,62 @@ void ZeldaDrawPpuFrame(uint8 *pixel_buffer, size_t pitch, uint32 render_flags) {
     SimpleHdma_DoLine(&hdma_chans[0]);
     SimpleHdma_DoLine(&hdma_chans[1]);
   }
+  World_EndFrame(g_zenv.ppu, render_flags);
+}
+
+// From choosing a player to writing a name, all on a wall of stones.
+static bool IsPlayerMenu(void) {
+  return main_module_index >= 1 && main_module_index <= 4;
+}
+
+// In the story and the ending: the columns of the screen between which there is a
+// picture. Beyond them the tilemap starts over, with something else.
+static bool GetSceneSides(int *x0, int *x1) {
+  int mod = main_module_index;
+  *x0 = 0, *x1 = 256;
+  if (IsPlayerMenu())
+    return true;
+  if (mod == 25)
+    return !player_is_indoors;
+  if (mod == 26 ? submodule_index >= 32 : mod != 20 || attract_sequence < 2 || attract_sequence > 4)
+    return false;
+  if (mod == 26 && !player_is_indoors) {
+    *x0 = ow_scroll_vars0.xstart - BG2HOFS_copy2;
+    *x1 = ow_scroll_vars0.xend - BG2HOFS_copy2 + 256;
+  } else {
+    // a room of half the width stands alone
+    int x = BG2HOFS_copy2 & 511;
+    *x0 = -x;
+    *x1 = x ? 512 - x : 256;
+  }
+  return true;
+}
+
+// There the landscape goes on mirrored, without figures or text, and around a room
+// what surrounds it. The stones come again every 16 pixels.
+static void MendPpuSides(uint8 *pixel_buffer, size_t pitch, uint32 render_flags) {
+  static uint32 ground[kPpuXPixels * 240];
+  Ppu *ppu = g_zenv.ppu;
+  int extra = ppu->extraLeftRight, width = 256 + extra * 2, x0, x1;
+  int n = IsPlayerMenu() ? 16 : player_is_indoors ? 8 : 0;
+  if (!extra || ppu->mode == 7 || !GetSceneSides(&x0, &x1) || (x0 <= -extra && x1 >= 256 + extra))
+    return;
+  x0 = IntMin(IntMax(x0, -extra), 0) + extra, x1 = IntMax(IntMin(x1, 256 + extra), 256) + extra;
+  uint8 enabled0 = ppu->screenEnabled[0], enabled1 = ppu->screenEnabled[1];
+  ppu->screenEnabled[0] &= 3, ppu->screenEnabled[1] &= 3;
+  DrawPpuLines((uint8 *)ground, width * 4, render_flags);
+  ppu->screenEnabled[0] = enabled0, ppu->screenEnabled[1] = enabled1;
+  for (int y = 0; y < (render_flags & kPpuRenderFlags_Height240 ? 240 : 224); y++) {
+    uint32 *d = (uint32 *)(pixel_buffer + y * pitch);
+    const uint32 *s = ground + y * width;
+    for (int x = 0; x < x0; x++) d[x] = s[n ? x0 + ((x - x0) & (n - 1)) : 2 * x0 - 1 - x];
+    for (int x = x1; x < width; x++) d[x] = s[n ? x1 - n + ((x - x1) & (n - 1)) : 2 * x1 - 1 - x];
+  }
+}
+
+void ZeldaDrawPpuFrame(uint8 *pixel_buffer, size_t pitch, uint32 render_flags) {
+  DrawPpuLines(pixel_buffer, pitch, render_flags);
+  MendPpuSides(pixel_buffer, pitch, render_flags);
 }
 
 void HdmaSetup(uint32 addr6, uint32 addr7, uint8 transfer_unit, uint8 reg6, uint8 reg7, uint8 indirect_bank) {

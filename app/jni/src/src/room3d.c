@@ -11,6 +11,7 @@
 #include "zelda_rtl.h"
 #include "config.h"
 #include "dungeon.h"
+#include "load_gfx.h"
 #include "snes/ppu.h"
 #include "player.h"
 #include "oam_owner.h"
@@ -25,10 +26,11 @@ enum {
   kTiles = 64,          // tiles per side of a whole room
   kWallBand = 24,       // every indoor wall is drawn three tiles thick
   kAtlasW = 256, kAtlasH = 320,  // cells of 16x16: 128 for the oam, the others for who stands still
-  kMaxVerts = 144 * 1024,
-  kMaxSpots = 16,  // as in the shader
+  kMaxVerts = 320 * 1024,
+  kMaxSpots = 24,  // as in the shader
+  kMaxTorches = 16,  // of those, the ones that stay where they are and cast shadows
   kBarRows = 4,         // tile rows below the room in its texture, for things in front of it
-  kPotRows = 2,         // and more below those, for the drawing of a pot
+  kPotRows = 4,         // and more below those, for the drawings of a pot and of water
   kOverlayMaxW = 256 + kPpuExtraLeftRight * 2, kOverlayMaxH = 240,
 };
 
@@ -42,13 +44,18 @@ static const float kSlab = 14.0f;       // height of the cut below the floor
 static float kPitch = 0.86f;            // camera angle below the horizon, radians
 static const float kFov = 0.50f;        // vertical, radians
 static const float kCamDist = 415.0f;
+static const float kZoomMin = 0.65f, kZoomMax = 2;  // at 2 four screens of the game can be seen
+static float g_zoom = 1, g_zoom_want = 1;          // outdoors, how much further away the camera is
+static volatile float g_zoom_stick;
+static volatile bool g_zoom_press;
+static const float kGemAhead = 34;       // how far beyond Link while the maiden speaks
 static const float kEndAhead = 97;       // how far beyond Link it looks after his fall
 static const float kDepthScale = 1.15f, kHeightScale = 1.35f;  // of the overworld
 
 enum {
   kShadowRes = 1024,
   // what the fragment shader does with a surface
-  kModeRoom = 0, kModeSprite = 1, kModeBlob = 2, kModeGlow = 3, kModeFlat = 4,
+  kModeRoom = 0, kModeSprite = 1, kModeBlob = 2, kModeGlow = 3, kModeFlat = 4, kModeWater = 5,
 };
 // Camera depth over which the picture goes from sharp to blurred.
 // A room that fits on the screen stays sharp nearly to its back wall.
@@ -57,9 +64,12 @@ static const float kFocusSmall[2] = { 105, 420 }, kFocusLarge[2] = { 85, 300 };
 static const float kSunDir[3] = { 0.76f, -0.56f, 0.33f };
 
 typedef struct Rect { int x0, z0, x1, z1; } Rect;
-typedef struct Vtx { float x, y, z, u, v, shade; } Vtx;
+// |back|: for what hides what it is taken to be that much further south, where it is
+// seen at the same place. Only the depth changes, not the drawing.
+typedef struct Vtx { float x, y, z, u, v, shade, back; } Vtx;
 
 static bool g_active, g_gl_ready;
+static bool g_dark_land;                       // it is that of the dark world
 static bool g_world;                           // what is shown is the overworld, see room3d_world.inc
 static uint8 g_room_px[kTiles * (kTiles + kBarRows + kPotRows) * 64 * 4];
 static uint8 g_atlas_px[kAtlasW * kAtlasH * 4];
@@ -72,13 +82,29 @@ static float g_cam_x = 128, g_cam_y, g_cam_z = 150;
 static Vtx g_vtx[kMaxVerts];
 // Order in the buffer: furniture, walls and floor, blob shadows, sprites, the
 // flame of the lamp, unseen copies that only cast shadows, glows.
-static int g_nvtx, g_furniture_end, g_room_end, g_shadow_end, g_flame_start, g_sprite_end, g_caster_end;
+static int g_nvtx, g_furniture_end, g_room_end, g_rail_end, g_sheet_start, g_water_end, g_shadow_end, g_flame_start, g_sprite_end, g_caster_end, g_torch_end;
 
 static float g_fire_pos[3], g_fire_power;       // hearth, power 0: there is none
 static float g_window[4], g_window_x, g_sun_power;  // y0, y1, z0, z1 on the west wall
+// Rows of windows in the walls to the sides of the castle, and the lightning behind them.
+typedef struct Panes { float x, y0, y1, z, side; int count; } Panes;
+static Panes g_panes[4];
+static int g_num_panes, g_strike_row, g_strike_age;
+static float g_strike;
+enum { kPaneStep = 64 };  // from one window to the next
 static float g_lamp_pos[3], g_lamp_power;       // dies away after the flame is gone
 static float g_spot[kMaxSpots][4], g_spot_color[kMaxSpots][3];  // torches: position and power
+static int g_spot_figures[kMaxTorches][2];  // the figures as this flame sees them
+static int g_spot_own[kMaxTorches][2];  // what the flame stands on: vertices that are not in its way
 static int g_num_spots;
+// The lights of the magic cast shadows too: |num| of them from |first| on in the list. They take
+// the squares that the torches leave free.
+static struct { int first, num; int figures[7][2]; bool own[7]; } g_cast;
+static int g_glow_end;
+// what every figure is made of, as seen from any side: it is turned around its middle
+static struct { float cx, z, a0, a1, h0, h1, base, u, v, s; bool link; } g_outline[128];
+static int g_num_outlines;
+static int g_wthings[132 + 1];  // where each row of things starts in the picture of the world
 // Those that Link lights: which spot each is, and its tile in the room. How much
 // it burns is kept by its number in the game.
 static struct { int spot; uint8 x, z; } g_torch[kMaxSpots];
@@ -137,6 +163,148 @@ static bool IsVictory(void) { return main_module_index == 19 || main_module_inde
 static bool IsDying(void) { return main_module_index == 18; }
 static bool HasFallen(void) { return IsDying() && submodule_index >= 3; }
 
+// The maiden speaks out of her crystal. The game takes the room away for that and shows
+// both on black; here the room stays as it was, and only its light goes.
+static bool g_maiden;
+static bool g_maiden_late;                     // it was going on already: her room has to be built first
+static float g_dream;                           // how far the light is gone
+static struct { float at[3], size, power, turn; } g_gem;  // the crystal; its size and power from 0 to 1
+
+// Agahnim sends Link to the other world. The game exchanges room, tiles and colours one after the other
+// behind a picture that waves and turns white. Here the old room stays as it was until all is white, and
+// the new world shows up when it is complete. Link stands still in front of all that.
+// The idea of keeping both whole is from the HD-2D remaster by promptnpray (MIT).
+static struct { bool on, holds, across; float white, wave[30]; int start; } g_warp;
+static Vtx g_solo[128 * 6 * 2];                // Link, to be drawn on top
+static int g_num_solo, g_solo_at[128][2], g_num_solo_at;
+
+// Where the journey to the other world is, by Agahnim or with the mirror, which goes through the same:
+// 1 and 2 before it, 3 the waves, 4 calm again, and from 5 on he is there. 0: there is none.
+static int WarpPart(void) {
+  if (main_module_index == 21) return submodule_index;
+  return main_module_index == 9 && (submodule_index == 35 || submodule_index == 44) ? subsubmodule_index + 1 : 0;
+}
+
+void Room3D_ZoomStick(float v) { g_zoom_stick = v; }
+void Room3D_ZoomPress(void) { g_zoom_press = main_module_index == 9 && (g_config.room3d ? g_active : g_gl_ready); }  // indoors it does nothing, not even later
+
+// How far to the sides of the screen of the game things are to be kept, as a part of it.
+float Room3D_SeenZoom(void) { return g_gl_ready ? fmaxf(g_zoom, 1) : 1; }
+
+float Room3D_FlatZoom(void) { return g_gl_ready && !g_config.room3d ? g_zoom : 1; }
+
+void Room3D_StepFlatZoom(bool shown, bool hidden) {
+  if (!g_gl_ready || g_config.room3d) return;  // see UpdateZoom
+  if (main_module_index == 9 && !submodule_index && shown) {
+    if (g_zoom_press) g_zoom_want = fabsf(g_zoom_want - 1) > 0.02f ? 1 : kZoomMax;
+    g_zoom_want = fminf(fmaxf(g_zoom_want * (1 + 0.022f * g_zoom_stick), kZoomMin), kZoomMax);
+  }
+  g_zoom_press = false;
+  float to = shown || hidden ? g_zoom_want : 1;
+  g_zoom = hidden || fabsf(to - g_zoom) < (shown ? 0.002f : 0.02f) ? to : g_zoom + (to - g_zoom) * (shown ? 0.16f : 0.3f);
+}
+
+bool Room3D_IsAcross(void) {
+  int part = WarpPart();
+  if (player_is_indoors || part < 1 || part > 12) return false;
+  return part >= 5 ? Room3D_IsOn() : g_effects && Room3D_IsOn() && overworld_map_state >= 14;
+}
+
+static void UpdateWarp(bool seen) {
+  int part = WarpPart();
+  bool on = g_effects && part <= 4 && (part || main_module_index == 21);
+  bool started = on && !g_warp.on;
+  g_warp.on = on;
+  if (!on) { g_warp.holds = g_warp.across = false, g_warp.white = 0; memset(g_warp.wave, 0, sizeof(g_warp.wave)); return; }
+  if (started) g_warp.holds = seen;
+  int step = part >= 2 ? palette_filter_countdown : 0;
+  bool across = Room3D_IsAcross();
+  if (across && !g_warp.across) g_warp.start = IntMin(step, 60);
+  g_warp.across = across;
+  g_warp.white = !across ? fminf(step / 24.0f, 1) : darkening_or_lightening_screen >= 0x80 ? 0 : fminf(fmaxf((66 - step) / (float)(66 - g_warp.start), 0), 1);
+  for (int i = 0; i < 30 && part >= 3; i++) {
+    int w = (int16)(hdma_table_dynamic[i * 8] - BG2HOFS_copy2);
+    if (abs(w) <= 64) g_warp.wave[i] = w;  // else it still belongs to the other place
+  }
+}
+
+static void TakeLinkOut(void) {
+  g_num_solo = 0;
+  for (int i = g_num_solo_at - 1; i >= 0; i--) {  // the last ones are the farthest
+    for (int j = g_solo_at[i][0]; j < g_solo_at[i][1]; j++) {
+      if (g_num_solo < countof(g_solo)) g_solo[g_num_solo++] = g_vtx[j];
+      g_vtx[j].x = g_vtx[j].y = g_vtx[j].z = 0;
+    }
+  }
+  g_num_solo_at = 0;
+  if (g_warp.across || main_module_index == 9) return;  // with the mirror only he goes, the others pale with the rest
+  // whoever was with him is gone at once, with his shadow
+  for (int j = g_shadow_end; j < g_nvtx; j++) g_vtx[j].x = g_vtx[j].y = g_vtx[j].z = 0;
+  for (int j = g_water_end; j + 5 < g_shadow_end; j += 6) {
+    float x = 0;
+    for (int i = 0; i < 6; i++) x += g_vtx[j + i].x / 6;
+    if (fabsf(x - g_link_at[0]) > 3)
+      for (int i = 0; i < 6; i++) g_vtx[j + i].x = g_vtx[j + i].y = g_vtx[j + i].z = 0;
+  }
+}
+
+static int MaidenSlot(void) {
+  for (int k = 0; k < 16; k++)
+    if (sprite_type[k] == 0xab && sprite_state[k]) return k;
+  return -1;
+}
+
+static bool IsMaidenScene(void) {
+  if (main_module_index == 22) return g_maiden;
+  int mod = main_module_index == 14 ? saved_module_for_menu : main_module_index;
+  if (mod != 7 || !player_is_indoors) return false;
+  return submodule_index == 24 && main_module_index == 7 ? g_maiden || subsubmodule_index == 0 : g_maiden && MaidenSlot() >= 0;
+}
+
+// The room of the crystal. When she is gone, the game already has the number of the one that the way out belongs to.
+static int MaidenRoom(void) {
+  static const uint8 kWayOut[][2] = { {0x28, 0x06}, {0x4a, 0x5a}, {0x59, 0x29}, {0x98, 0x90}, {0x0e, 0xde}, {0xd6, 0xa4}, {0xdb, 0xac} };
+  for (int i = 0; i < countof(kWayOut) && main_module_index == 22; i++)
+    if (kWayOut[i][0] == dungeon_room_index) return kWayOut[i][1];
+  return dungeon_room_index;
+}
+
+// Also when nothing of her room is known, because a game was loaded in the middle of it or 3D was off.
+static bool IsMaidenUnderway(void) {
+  int mod = main_module_index == 14 ? saved_module_for_menu : main_module_index;
+  if (main_module_index == 22) return player_is_indoors && MaidenRoom() != dungeon_room_index;
+  return mod == 7 && player_is_indoors && ((main_module_index == 7 && submodule_index == 24) || MaidenSlot() >= 0);
+}
+
+static void UpdateMaiden(bool was_active) {
+  // a game loaded in the middle of it: what was on the screen is not her room
+  static int room;
+  bool same = room == MaidenRoom();
+  room = MaidenRoom();
+  g_maiden = was_active && same && g_effects && IsMaidenScene();
+  g_maiden_late = !g_maiden && g_effects && IsMaidenUnderway();
+  g_dream = !was_active ? 0 : fminf(fmaxf(g_dream + (g_maiden ? 0.025f : -0.05f), 0), 1);
+  int k = g_maiden && main_module_index != 22 ? MaidenSlot() : -1;
+  bool there = k >= 0 && submodule_index != 24 && sprite_ai_state[k] >= 1;
+  if (!g_maiden) g_gem.power = 0;
+  g_gem.power += fminf(fmaxf(there - g_gem.power, -0.05f), 0.04f);
+  if (g_maiden_late) {  // as if all of it had been seen
+    g_maiden = true;
+    g_dream = submodule_index != 24 || subsubmodule_index ? 1 : fminf(palette_filter_countdown * 0.025f, 1);
+    k = main_module_index != 22 ? MaidenSlot() : -1;
+    there = k >= 0 && submodule_index != 24 && sprite_ai_state[k] >= 1;
+    g_gem.power = there;
+  }
+  if (there) {
+    g_gem.size = 128.0f / (128 + 2 * poly_config1);  // it comes from far away
+    g_gem.turn = poly_b * (6.2832f / 256);
+  } else {
+    g_gem.turn += 0.07f;
+  }
+}
+
+static float Gloom(void) { return fmaxf(g_end, g_dream); }
+
 static void UpdateEnd(bool restart) {
   float want = HasFallen() && submodule_index < 13, red = IsDying() && (submodule_index == 4 || (submodule_index == 5 && some_menu_ctr));
   g_end += fminf(fmaxf(want - g_end, -0.03f), 0.025f);
@@ -189,16 +357,10 @@ static bool ShouldDraw(void) {
   // the map of the dungeon takes the place of the room, once that has faded out and until it returns
   if (main_module_index == 14 && submodule_index == 3 && overworld_map_state != 0 && overworld_map_state != 8)
     return false;
-  // the last fight rebuilds its room while it lasts
-  if (dungeon_room_index == 0)
-    return false;
-  // of the dungeons only the castle with its sewers and its tower, the Eastern and the Desert Palace,
-  // the Tower of Hera and the Palace of Darkness for now; the rest is flat,
-  // and so does anything with a layer on top. Module 15 is the way out
-  // and 17 the way in by falling.
+  // anything with a layer on top stays flat. Module 15 is the way out and 17 the way in by falling.
   uint8 palace = cur_palace_index_x2;
   return Room3D_IsOn() && (mod == 7 || mod == 15 || mod == 17 || IsVictory() || (IsDying() && g_effects)) && player_is_indoors &&
-         (palace == 0xff || palace <= 8 || palace == 12 || palace == 20) && !ppu->forcedBlank && ppu->mode == 1 &&
+         (palace == 0xff || palace <= 26) && !ppu->forcedBlank && ppu->mode == 1 &&
          (!(ppu->screenEnabled[0] & 1) || HasBars());
 }
 
@@ -253,6 +415,44 @@ static void TraceRoom(int room) {
   Dungeon_LoadAttributeTable();
   memcpy(g_early_attr, dung_bg2_attr_table, sizeof(g_early_attr));
   memcpy(g_ram, g_ram_backup, sizeof(g_ram_backup));
+}
+
+// The same for the whole room, when the game has already taken it away for the maiden: between
+// these two calls everything is as if Link had just come in, with the boss beaten.
+static uint16 g_doors_down;
+
+static void KeepDoorsHook(int kind, bool done) { dung_flag_trapdoors_down = g_doors_down; }
+
+static void BringRoomBack(bool begin) {
+  static uint16 colors[256];
+  static uint8 main_layers, sub_layers, math, brightness;
+  Ppu *ppu = g_zenv.ppu;
+  if (!begin) {
+    memcpy(g_ram, g_ram_backup, sizeof(g_ram_backup));
+    memcpy(ppu->cgram, colors, sizeof(colors));
+    ppu->screenEnabled[0] = main_layers, ppu->screenEnabled[1] = sub_layers;
+    ppu->mathEnabled = math, ppu->brightness = brightness;
+    return;
+  }
+  memcpy(g_ram_backup, g_ram, sizeof(g_ram_backup));
+  memcpy(colors, ppu->cgram, sizeof(colors));
+  main_layers = ppu->screenEnabled[0], sub_layers = ppu->screenEnabled[1];
+  math = ppu->mathEnabled, brightness = ppu->brightness;
+  dungeon_room_index = MaidenRoom();
+  save_dung_info[dungeon_room_index] |= (dung_savegame_state_bits | 0x8000) >> 4;
+  g_doors_down = dung_flag_trapdoors_down;  // whether they are shut depends on where he came from
+  g_room_draw_hook = &KeepDoorsHook;
+  Dungeon_LoadRoom();
+  g_room_draw_hook = NULL;
+  // what can be walked on is still there, for both layers
+  memcpy(dung_bg2_attr_table, g_ram_backup + (dung_bg2_attr_table - g_ram), 0x2000);
+  overworld_palette_aux_or_main = 0;
+  Palette_Load_DungeonSet();
+  memcpy(ppu->cgram + 32, aux_palette_buffer + 32, 96 * sizeof(uint16));
+  int props = dung_hdr_bg2_properties;
+  ppu->screenEnabled[0] = props == 3 ? 0x17 : 0x16;
+  ppu->screenEnabled[1] = props == 0 || props == 3 ? 0 : props == 2 ? 3 : 1;
+  ppu->mathEnabled = 0, ppu->brightness = 15;
 }
 
 // ---------------------------------------------------------------- textures
@@ -317,10 +517,104 @@ static bool HoleNearby(int x, int z) {
   return false;
 }
 
+// The floor of Mothula slides about below everyone's feet: it is all of the layer
+// below, which the game scrolls on its own while the walls stay.
+static void SlideFloor(const uint8 (*pal)[3]) {
+  int dx = (int16)(BG1HOFS_copy2 - BG2HOFS_copy2), dy = (int16)(BG1VOFS_copy2 - BG2VOFS_copy2);
+  if (GetRoomHeaderPtr(dungeon_room_index)[4] != 2 || !(dx | dy)) return;
+  const Ppu *ppu = g_zenv.ppu;
+  uint8 px[8 * 8 * 4];
+  int stride = g_tw * 8 * 4, last = -1;
+  for (int z = 0; z < g_th * 8; z++) {
+    int v = (z + g_org_z * 8 + dy) & 511;
+    for (int x = 0; x < g_tw * 8; x++) {
+      if (!g_lower[z >> 3][x >> 3]) {
+        x |= 7;
+        continue;
+      }
+      int u = (x + g_org_x * 8 + dx) & 511;
+      uint16 e = dung_bg1[(v >> 3) * kTiles + (u >> 3)];
+      if (e != last) {
+        DrawTile4bpp(px, 32, &ppu->vram[(ppu->bgLayer[0].tileAdr + (e & 0x3ff) * 16) & 0x7fff], e & 0x4000, e & 0x8000,
+                     pal + (e >> 10 & 7) * 16);
+        last = e;
+      }
+      const uint8 *p = px + (v & 7) * 32 + (u & 7) * 4;
+      if (p[3]) memcpy(g_room_px + z * stride + x * 4, p, 4);
+    }
+  }
+}
+
+enum { kCellVoid, kCellWall, kCellFloor, kCellLedge };
+
+static bool IsPool(int tx, int tz);
+static uint8 g_pit_px[kTiles * kTiles * 64];  // where the drawing of the room shows the bottom of a pit
+static uint8 g_pit_tile[kTiles][kTiles];      // the tiles where it does
+static bool g_any_pit;
+
+// The walls that go down into a pit end in scattered dots, for want of darker colors. Those
+// are turned into stones that get darker and darker.
+static void SmoothPitEdges(void) {
+  enum { kNear = 4 };
+  static uint8 dots[kTiles][kTiles], src[kTiles * kTiles * 64][4], done[kTiles * kTiles * 64][4];
+  static int done_w, done_h;
+  int w = g_tw * 8, h = g_th * 8;
+  if (!g_any_pit) return;
+  // most of the time nothing has changed since the last frame
+  if (done_w == w && done_h == h && !memcmp(src, g_room_px, w * h * 4)) {
+    for (int i = 0; i < g_tw * h; i++)
+      if (dots[i / g_tw / 8][i % g_tw]) memcpy(g_room_px + i * 32, done[i * 8], 32);
+    return;
+  }
+  memcpy(src, g_room_px, w * h * 4);
+  memset(dots, 0, sizeof(dots));
+  for (int z = 0; z < g_th; z++) {
+    for (int x = 0; x < g_tw; x++) {
+      if (!g_pit_tile[z][x] || (g_attr[z][x] != 0x20 && g_cell[z][x] != kCellLedge)) continue;
+      int n = 0, empty = 0;
+      for (int i = 0; i < 64; i++) {
+        int px = x * 8 + i % 8, py = z * 8 + i / 8;
+        const uint8 *q = &g_pit_px[py * w + px];
+        empty += *q;
+        if (px < 2 || py < 2 || px >= w - 2 || py >= h - 2 || !*q) continue;
+        n += ((!q[-1] || !q[-2]) && (!q[1] || !q[2])) || ((!q[-w] || !q[-2 * w]) && (!q[w] || !q[2 * w]));
+      }
+      dots[z][x] = n >= 5 || (empty >= 40 && empty < 64);
+    }
+  }
+  for (int z = 0; z < g_th; z++) {
+    for (int x = 0; x < g_tw; x++) {
+      if (!dots[z][x]) continue;
+      for (int i = 0; i < 64; i++) {
+        int px = x * 8 + i % 8, py = z * 8 + i / 8, at = py * w + px;
+        float all = 0, full = 0, total = 0, sum[3] = { 0 };
+        for (int j = IntMax(py - kNear, 0); j <= IntMin(py + kNear, h - 1); j++) {
+          for (int k = IntMax(px - kNear, 0); k <= IntMin(px + kNear, w - 1); k++) {
+            int d = (j - py) * (j - py) + (k - px) * (k - px);
+            float f = 1.0f / (3 + d);
+            all += f;
+            if (g_pit_px[j * w + k]) continue;
+            full += f;
+            f /= 1 + d, total += f;  // the closest ones tell the color
+            for (int c = 0; c < 3; c++) sum[c] += src[j * w + k][c] * f;
+          }
+        }
+        float lit = full / all;
+        for (int c = 0; c < 3; c++)
+          g_room_px[at * 4 + c] = total > 0 ? (uint8)((g_pit_px[at] ? sum[c] / total : src[at][c]) * lit * lit) : 0;
+      }
+    }
+  }
+  memcpy(done, g_room_px, w * h * 4);
+  done_w = w, done_h = h;
+}
+
 static void BuildRoomTexture(const uint8 (*pal)[3]) {
   const Ppu *ppu = g_zenv.ppu;
   int adr = ppu->bgLayer[1].tileAdr;
   int stride = g_tw * 8 * 4;
+  if (g_any_pit) memset(g_pit_px, 0, sizeof(g_pit_px)), memset(g_pit_tile, 0, sizeof(g_pit_tile));
+  g_any_pit = false;
   for (int y = 0; y < g_th; y++) {
     for (int x = 0; x < g_tw; x++) {
       int alias = g_alias[y][x] - 1;
@@ -328,14 +622,30 @@ static void BuildRoomTexture(const uint8 (*pal)[3]) {
       DrawTile4bpp(g_room_px + y * 8 * stride + x * 8 * 4, stride,
                    &ppu->vram[(adr + (e & 0x3ff) * 16) & 0x7fff], e & 0x4000, e & 0x8000,
                    pal + (e >> 10 & 7) * 16);
-      // nothing is drawn at the bottom of a hole: that is darkness, not the outside
-      if (HoleNearby(x, y))
+      // nothing is drawn at the bottom of a hole: that is darkness, not the outside. Neither
+      // between the lines of the floors that only show when the torches burn
+      if (HoleNearby(x, y) || (!g_attr[y][x] && !g_lower[y][x] && !IsBlankTile(e) &&
+                               IsBlankTile(dung_bg1[(y + g_org_z) * kTiles + x + g_org_x]))) {
+        // at its bank the lava of the layer below is seen between the last stones
+        uint16 low = dung_bg1[(y + g_org_z) * kTiles + x + g_org_x];
+        uint8 below[8 * 8 * 4];
+        bool lava = low != e && !g_lower[y][x] && (ppu->screenEnabled[1] & 1) && IsPool(x, y);
+        // the tower over the clouds: the grid that is seen far down through its holes
+        bool grid = !lava && (low & 0x3ff) == 0xc1 && !g_lower[y][x] && dung_hdr_bg2_properties == 1 && (ppu->screenEnabled[1] & 1);
+        if (lava || grid)
+          DrawTile4bpp(below, 32, &ppu->vram[(ppu->bgLayer[0].tileAdr + (low & 0x3ff) * 16) & 0x7fff], low & 0x4000, low & 0x8000,
+                       pal + (low >> 10 & 7) * 16);
         for (int i = 0; i < 64; i++) {
           uint8 *d = g_room_px + (y * 8 + i / 8) * stride + (x * 8 + i % 8) * 4;
-          if (!d[3]) d[0] = d[1] = d[2] = 0, d[3] = 255;
+          if (!d[3] && (lava || (grid && below[i * 4 + 3]))) memcpy(d, below + i * 4, 4);
+          if (!d[3] && grid) d[0] = d[1] = d[2] = 0, d[3] = 255;  // no dots to be smoothed
+          if (!d[3]) d[0] = d[1] = d[2] = 0, d[3] = 255, g_pit_px[(y * 8 + i / 8) * g_tw * 8 + x * 8 + i % 8] = g_pit_tile[y][x] = 1, g_any_pit = true;
         }
+      }
     }
   }
+  SmoothPitEdges();
+  SlideFloor(pal);
 }
 
 typedef struct Bar { uint8 x, z; uint16 tile; } Bar;
@@ -362,15 +672,68 @@ static void FindSlide(void) {
   }
 }
 
+// Light that falls in through the windows, or the slime of Vitreous: a layer that is seen through,
+// lying on the floor. Its tiles use the place of the bars, which are never in the same room.
+static uint8 g_film[kTiles][kTiles];  // 1 + index of the tile
+static uint16 g_sheet_tile[255];
+static int g_num_sheets;
+
+static bool HasSheet(void) {
+  return (g_zenv.ppu->screenEnabled[1] & 1) && !(g_zenv.ppu->screenEnabled[0] & 1) && (dung_hdr_bg2_properties == 4 || dung_hdr_bg2_properties == 7);
+}
+
 static void BuildBarTexture(const uint8 (*pal)[3]) {
   const Ppu *ppu = g_zenv.ppu;
   int stride = g_tw * 8 * 4;
-  for (int i = 0; i < g_num_bars; i++) {
-    uint16 e = g_bars[i].tile;
+  for (int i = 0; i < IntMax(g_num_bars, g_num_sheets); i++) {
+    uint16 e = g_num_sheets ? g_sheet_tile[i] : g_bars[i].tile;
     DrawTile4bpp(g_room_px + (g_th + i / g_tw) * 8 * stride + i % g_tw * 8 * 4, stride,
                  &ppu->vram[(ppu->bgLayer[1].tileAdr + (e & 0x3ff) * 16) & 0x7fff], e & 0x4000, e & 0x8000,
                  pal + (e >> 10 & 7) * 16);
   }
+}
+
+// Deep water that comes and goes is a layer of its own, added to the floor of its pool. The same
+// 16x16 drawing all over; the game lets it grow from the middle, here its surface rises and sinks.
+enum { kWaterU = 40, kPoolDepth = 17 };
+static float g_water, g_below_dam;          // how full the pools of this room are, 0 to 1
+enum { kDamRow = 12 };                      // the gate in the room of the dam: behind it the water is always high
+
+static bool IsPool(int tx, int tz) {
+  if (tx < 0 || tz < 0 || tx >= g_tw || tz >= g_th || cur_palace_index_x2 == 14) return false;  // in Misery Mire it is the slime of Vitreous
+  int t = dung_bg1[(tz + g_org_z) * kTiles + tx + g_org_x] & 0x3ff;
+  return (t >= 0x1b0 && t <= 0x1b1) || (t >= 0x1b6 && t <= 0x1b9);
+}
+
+static void BuildWaterTexture(const uint8 (*pal)[3]) {
+  int at = -1, stride = g_tw * 8 * 4;
+  for (int i = 0; i < g_tw * g_th && at < 0; i++)
+    if (IsPool(i % g_tw, i / g_tw)) at = i;
+  if (at < 0 || g_water <= 0) return;
+  int px = at % g_tw, pz = at / g_tw;  // it repeats every two tiles, from any of them
+  for (int i = 0; i < 16; i++) {  // twice each way, to look up around its edges
+    int x = px + (i & 1), z = pz + (i >> 2 & 1);
+    uint16 e = dung_bg1[(z + g_org_z) * kTiles + x + g_org_x];
+    DrawTile4bpp(g_room_px + ((g_th + kBarRows + (i >> 2)) * 8 * stride) + (kWaterU + (i & 3) * 8) * 4, stride,
+                 &g_zenv.ppu->vram[(g_zenv.ppu->bgLayer[0].tileAdr + (e & 0x3ff) * 16) & 0x7fff], e & 0x4000, e & 0x8000,
+                 pal + (e >> 10 & 7) * 16);
+  }
+}
+
+static void UpdateWater(bool restart) {
+  const Ppu *ppu = g_zenv.ppu;
+  static int sub, from;
+  bool seen = (ppu->screenEnabled[1] & 1) && (ppu->mathEnabled & 2) && !(ppu->screenEnabled[0] & 1);
+  int now = main_module_index == 7 && submodule_index >= 11 && submodule_index <= 13 ? submodule_index : 0;
+  float want = seen;
+  if (now && now != sub) from = water_hdma_var2;
+  sub = now;
+  if (now == 11) want = seen && from != water_hdma_var4 ? (float)(water_hdma_var2 - water_hdma_var4) / (from - water_hdma_var4) : 0;
+  if (now == 12) want = !seen || subsubmodule_index < 10 ? 0 : subsubmodule_index == 10 ? 0.02f :
+    0.05f + 0.95f * fminf((float)(water_hdma_var2 - 0x30) / IntMax(water_hdma_var4 - 0x30, 1), 1);
+  want = fminf(fmaxf(want, 0), 1);
+  g_below_dam = now == 13 ? fminf(water_hdma_var2 / 120.0f, 1) : fminf(1, restart ? 1 : g_below_dam + 0.02f);
+  g_water = restart || !seen ? want : g_water + fminf(fmaxf(want - g_water, -0.02f), 0.02f);
 }
 
 // A pot is drawn standing on a slab. Apart: the pot, its edge drawn on all
@@ -434,7 +797,6 @@ static void SideQuad(float x, float z0, float z1, float h0, float h1,
 
 // ---------------------------------------------------------------- shape of the room
 
-enum { kCellVoid, kCellWall, kCellFloor, kCellLedge };
 
 static int TileAt(int tx, int tz) {
   return (tx < 0 || tz < 0 || tx >= g_tw || tz >= g_th) ? -1 : g_map[tz][tx] & 0x3ff;
@@ -491,7 +853,7 @@ static bool IsSlopeAttr(uint8 a) { return (a & 0xf4) == 0x10; }
 
 static bool IsStairs(int tx, int tz) {
   const RoomObj *o = OwnerOf(tx, tz);
-  return o && ((o->kind >= 0x12d && o->kind <= 0x133) || (o->kind >= 0x21b && o->kind <= 0x21e) || o->kind == 0x229);
+  return o && ((o->kind >= 0x12d && o->kind <= 0x133) || (o->kind >= 0x21b && o->kind <= 0x21e) || o->kind == 0x229 || o->kind == 0x233);
 }
 
 typedef struct ObjShape ObjShape;
@@ -501,10 +863,12 @@ static const ObjShape *ShapeOf(int kind);
 // to a wall that runs diagonally the bank inside of it is about as close to the
 // // void as a corner of the wall would be, but beyond the inner edge of the wall.
 // Without a bank that inner edge comes right after the outer one.
+static bool g_inside;  // the edge of the map does not count as void
+
 static bool IsNearVoid(int x, int z) {
   for (int j = z - 3; j <= z + 3; j++) {
     for (int i = x - 3; i <= x + 3; i++) {
-      if (CellAt(i, j) != kCellVoid)
+      if (CellAt(i, j) != kCellVoid || (g_inside && (i < 0 || j < 0 || i >= g_tw || j >= g_th)))
         continue;
       if (abs(i - x) + abs(j - z) <= 3 || i < 0 || j < 0 || i >= g_tw || j >= g_th)
         return true;
@@ -576,20 +940,28 @@ static void FindSky(const uint16 fill[4]) {
 
 // Sorts the tiles into void, wall and floor. Every indoor wall is drawn three
 // tiles thick, and beyond it there is only the filler that is also in the corner.
+static bool g_to_edge;  // the walls reach the edge of the map, with no filler around
+
 static bool SortCells(void) {
   g_open_sky = IsOpenSky();
   // a room that hangs over a pit has the filler further down, if anywhere
   g_over_pit = g_attr[0][0] == 0x20;
   int fz = g_over_pit ? g_th - 2 : 0;
   uint16 fill[4] = { TileAt(0, fz), TileAt(1, fz), TileAt(0, fz + 1), TileAt(1, fz + 1) };
+  // where the wall begins right at the edge there is none: that corner does not repeat
+  bool filler = g_over_pit || g_open_sky || (TileAt(2, 0) == fill[0] && TileAt(3, 0) == fill[1]) || (TileAt(0, 2) == fill[0] && TileAt(1, 2) == fill[1]);
+  g_to_edge = !filler;
   for (int z = 0; z < g_th; z++) {
     for (int x = 0; x < g_tw; x++) {
       int t = TileAt(x, z);
-      bool v = g_attr[z][x] && g_attr[z][x] != 0x20 && (t == fill[0] || t == fill[1] || t == fill[2] || t == fill[3]);
+      bool v = filler && g_attr[z][x] && g_attr[z][x] != 0x20 && (t == fill[0] || t == fill[1] || t == fill[2] || t == fill[3]);
       g_cell[z][x] = v ? kCellVoid : kCellFloor;
     }
   }
-  if (g_open_sky) FindSky(fill);
+  if (g_open_sky) {  // and the filler below the room, which is that of the rest of the tower
+    FindSky(fill);
+    FindSky((uint16[4]){ TileAt(0, g_th - 2), TileAt(1, g_th - 2), TileAt(0, g_th - 1), TileAt(1, g_th - 1) });
+  }
   // the tip of an outward corner is left blank in the drawings: borrow the tile
   // that comes next along the wall
   memset(g_alias, 0, sizeof(g_alias));
@@ -616,8 +988,9 @@ static bool SortCells(void) {
       } else {
         const RoomObj *o = OwnerOf(x, z);
         // doors and steps that lead through a ledge are drawn on its slope
+        // (3a and 3b are the stars in the floor)
         bool opening = o && (o->kind & 0xf00) == kRoomObjDoor && a != 0 && (a & 0xfe) != 0x8e;
-        if (IsStairs(x, z) || opening || (a & 0xf0) == 0x30 || (a & 0xfe) == 0x5e || ((a == 1 || a == 4 || IsSlopeAttr(a) || (a & 0xf8) == 0x28) &&
+        if (IsStairs(x, z) || opening || ((a & 0xf0) == 0x30 && (a & 0xfe) != 0x3a) || (a & 0xfe) == 0x5e || ((a == 1 || a == 4 || IsSlopeAttr(a) || (a & 0xf8) == 0x28) &&
                                !(o && ShapeOf(o->kind))))
           g_cell[z][x] = kCellLedge;
         else
@@ -631,6 +1004,17 @@ static bool SortCells(void) {
       if (g_cell[z][x] == kCellFloor && (g_attr[z][x] & 0xfe) == 0x8e)
         for (int i = x - 1; i <= x + 1; i++)
           if (g_cell[z][i] == kCellLedge) g_cell[z][i] = kCellFloor;
+  // a ledge that runs on into the next room is no wall at the edge of this one
+  g_inside = true;
+  for (int side = 0; side < 2; side++) {
+    for (int z = 0; z < g_th; z++) {
+      int x = side ? g_tw - 1 : 0, d = side ? -1 : 1, n = 0;
+      while (n < 3 && CellAt(x + n * d, z) == kCellWall && !IsNearVoid(x + n * d, z) && g_attr[z][x + n * d] == g_attr[z][x + 3 * d]) n++;
+      if (n < 3 || CellAt(x + 3 * d, z) != kCellLedge || TileAt(x, z) != TileAt(x + 2 * d, z)) continue;
+      for (int i = 0; i < 3; i++) g_cell[z][x + i * d] = kCellLedge, walls--;
+    }
+  }
+  g_inside = false;
   CloseDoors();
   return walls > 20 && floors > 8;
 }
@@ -647,6 +1031,13 @@ static bool IsRailing(int tx, int tz) {
 // Floors separated by a ledge are at different heights. The foot of the ledge
 // is attribute 4, its upper edge 28 to 2f. A railing stands on the upper one, and
 // where it has no ledge below, the lower floor goes on underneath.
+static bool g_strip[kTiles][kTiles];  // floor below the side of a bridge
+
+// The floor below a bridge and the one on it are not the same, side by side as they may be.
+static bool IsStripEdge(int ax, int az, int bx, int bz) {
+  return (g_strip[az][ax] && !g_lower[bz][bx]) || (g_strip[bz][bx] && !g_lower[az][ax]);
+}
+
 static void FindLevels(void) {
   static const int8 kDirs[4][2] = { {1, 0}, {-1, 0}, {0, 1}, {0, -1} };
   static uint16 stack[kTiles * kTiles];
@@ -661,7 +1052,7 @@ static void FindLevels(void) {
       int sx = s % g_tw, sz = s / g_tw;
       if (seen[sz][sx] || g_cell[sz][sx] != kCellFloor || IsRailing(sx, sz) != (pass == 1))
         continue;
-      int n = 0, foot = 0, edge = 0, lower = 0, rests = 0, hollow = 0, bridge = 0;
+      int n = 0, foot = 0, edge = 0, lower = 0, rests = 0, hollow = 0, bridge = 0, above = 0, level_with = 0;
       stack[n++] = s;
       seen[sz][sx] = 1;
       for (int i = 0; i < n; i++) {
@@ -670,13 +1061,17 @@ static void FindLevels(void) {
         for (int k = 0; k < 4; k++) {
           int x = stack[i] % g_tw + kDirs[k][0], z = stack[i] / g_tw + kDirs[k][1];
           int c = CellAt(x, z);
-          if (c == kCellLedge && !IsStairs(x, z)) {
+          if (c == kCellFloor && pass == 0 && !IsRailing(x, z) && IsStripEdge(stack[i] % g_tw, stack[i] / g_tw, x, z)) {
+            if (g_strip[z][x]) edge++, rests++;
+            else foot++;
+          } else if (c == kCellLedge && !IsStairs(x, z)) {
             foot += g_attr[z][x] == 4 || IsSlopeAttr(g_attr[z][x]);
             edge += (g_attr[z][x] & 0xf8) == 0x28;
             rests += pass == 0 && (g_attr[z][x] & 0xf8) == 0x28;
           } else if (c == kCellFloor && IsRailing(x, z) != (pass == 1)) {
             if (pass == 1) {
-              edge += g_level[z][x] == 2;
+              edge += g_level[z][x] == 2, above += g_level[z][x] == 2;
+              level_with += g_level[z][x] == 1 && g_attr[z][x] != 0x20;
               bridge += g_bridge[z][x], rests += g_level[z][x] == 2 && !g_bridge[z][x];
             } else {
               while (IsRailing(x, z)) x += kDirs[k][0], z += kDirs[k][1];
@@ -691,7 +1086,8 @@ static void FindLevels(void) {
           }
         }
       }
-      int level = pass == 1 ? 1 + (edge > 0) : edge > foot ? 2 : 1;
+      // one around a pit stands on the floor at its side, even if it ends at the bank of the pit
+      int level = pass == 1 ? 1 + (above || (edge > 0 && !level_with)) : edge > foot ? 2 : 1;
       any_lower |= level == 1 && lower * 2 > n;
       if (pass == 0 && !foot && !edge && lower * 2 <= n && num_unsure < countof(unsure))
         unsure[num_unsure++] = s;
@@ -707,13 +1103,32 @@ static void FindLevels(void) {
       for (int i = 0; i < n; i++) {
         for (int k = 0; k < 4; k++) {
           int x = stack[i] % g_tw + kDirs[k][0], z = stack[i] / g_tw + kDirs[k][1];
-          if (CellAt(x, z) == kCellFloor && !IsRailing(x, z) && g_level[z][x] != 2) {
+          if (CellAt(x, z) == kCellFloor && !IsRailing(x, z) && g_level[z][x] != 2 &&
+              !IsStripEdge(stack[i] % g_tw, stack[i] / g_tw, x, z)) {
             g_level[z][x] = 2;
             stack[n++] = z * g_tw + x;
           }
         }
       }
     }
+  }
+}
+
+static bool IsLowFloor(int tx, int tz) {
+  return CellAt(tx, tz) == kCellFloor && !IsRailing(tx, tz) && g_level[tz][tx] == 1 && g_attr[tz][tx] != 0x20;
+}
+
+// A railing in the middle of a lower floor stands on that one, even where it runs into
+// another that is on the upper floor.
+static void LowerRailings(void) {
+  for (int s = 0; s < g_tw * g_th * 2; s++) {
+    int x = s / 2 % g_tw, z = s / 2 / g_tw, dx = s & 1, dz = !dx, n = 0;  // to the south, to the east
+#define MIDDLE(i) (IsRailing(x + dx * (i), z + dz * (i)) && CellAt(x + dx * (i), z + dz * (i)) == kCellFloor && \
+                   IsLowFloor(x + dx * (i) + dz, z + dz * (i) + dx) && IsLowFloor(x + dx * (i) - dz, z + dz * (i) - dx))
+    if (MIDDLE(-1)) continue;
+    while (MIDDLE(n)) n++;
+#undef MIDDLE
+    for (int i = 0; i < n && n >= 3; i++) g_level[z + dz * i][x + dx * i] = 1, g_bridge[z + dz * i][x + dx * i] = 0;
   }
 }
 
@@ -726,6 +1141,16 @@ static float ToCell(float px, float pz, int tx, int tz, float *cx, float *cz) {
   *cx = fminf(fmaxf(px, tx * 8), tx * 8 + 8);
   *cz = fminf(fmaxf(pz, tz * 8), tz * 8 + 8);
   return fmaxf(fabsf(px - *cx), fabsf(pz - *cz));
+}
+
+// Half of a tile on a diagonal is still the bank. How far the wall is from a point on that side, or 0.
+static float ToSlope(float x, float z, int i, int j) {
+  bool w = IsOpen(i - 1, j), e = IsOpen(i + 1, j), n = IsOpen(i, j - 1), s = IsOpen(i, j + 1);
+  if (!IsSlopeAttr(g_attr[j][i]) || w == e || n == s) return 0;
+  float dx = x - i * 8 - 4, dz = z - j * 8 - 4, dir = w == n ? 1 : -1;
+  float t = fminf(fmaxf((dx - dz * dir) * 0.5f, -4), 4);  // along the slope
+  float off = (dx - t) * (w ? -1 : 1) + (dz + t * dir) * (n ? -1 : 1);
+  return off > 0 ? fabsf(dx - t) + fabsf(dz + t * dir) : 0;
 }
 
 static void FindGround(void) {
@@ -755,6 +1180,7 @@ static void FindGround(void) {
             if (g_level[j][i] == 2) hi = ledge && g_bridge[j][i] ? hi : fminf(hi, d);
             else lo = fminf(lo, d);
           } else if (g_cell[j][i] == kCellWall) {
+            if (diagonal) d = fmaxf(d, ToSlope(x * 8, z * 8, i, j));
             // a ledge may also run into the wall, with no floor above it
             if (d > 0 || CellAt(x, z) == kCellLedge || CellAt(x - 1, z) == kCellLedge ||
                 CellAt(x, z - 1) == kCellLedge || CellAt(x - 1, z - 1) == kCellLedge)
@@ -768,6 +1194,19 @@ static void FindGround(void) {
       else g_ground[z][x] = hi == 0 ? kLedge : 0;
     }
   }
+  // steps are level from side to side, and all of a kind
+  for (int n = 0; n < g_num_objs; n++) {
+    const RoomObj *o = &g_objs[n];
+    int x0 = o->x0 - g_org_x, x1 = o->x1 - g_org_x, z0 = o->z0 - g_org_z, z1 = o->z1 - g_org_z;
+    bool all = x0 >= 0 && z0 >= 0 && x1 <= g_tw && z1 <= g_th && x1 - x0 >= 2 && z1 - z0 >= 2;
+    for (int z = z0; z < z1 && all; z++)
+      for (int x = x0; x < x1 && all; x++) all = g_cell[z][x] == kCellLedge && IsStairs(x, z);
+    if (!all) continue;
+    float top = g_ground[z0][(x0 + x1) / 2], end = g_ground[z1][(x0 + x1) / 2];
+    if (fabsf(top - end) < kLedge - 1) continue;
+    for (int z = z0; z <= z1; z++)
+      for (int x = x0; x <= x1; x++) g_ground[z][x] = top + (end - top) * (z - z0) / (z1 - z0);
+  }
 }
 
 static float GroundAt(float x, float z) {
@@ -777,6 +1216,67 @@ static float GroundAt(float x, float z) {
   x -= i, z -= j;
   return (g_ground[j][i] * (1 - x) + g_ground[j][i + 1] * x) * (1 - z) +
          (g_ground[j + 1][i] * (1 - x) + g_ground[j + 1][i + 1] * x) * z;
+}
+
+// The height of the water above the floor of the pool. It is seen as far as the bank is lower than it.
+static float WaterHeight(int tz) {
+  return 0.3f + (dungeon_room_index == 0x10b && tz + g_org_z > kDamRow ? g_below_dam : g_water) * kPoolDepth;
+}
+
+static bool IsLow(int tx, int tz) {
+  int c = CellAt(tx, tz);
+  if (c == kCellVoid || c == kCellWall || IsUpper(tx, tz)) return false;
+  return fminf(fminf(g_ground[tz][tx], g_ground[tz][tx + 1]), fminf(g_ground[tz + 1][tx], g_ground[tz + 1][tx + 1])) < WaterHeight(tz);
+}
+
+// From here to the pool straight along a row or a column, over its bank.
+static bool ReachesPool(int tx, int tz, int dx, int dz) {
+  for (int i = 0; i < 5; i++, tx += dx, tz += dz) {
+    if (IsPool(tx, tz)) return true;
+    if (!IsLow(tx, tz) || (dz && CellAt(tx, tz) != kCellLedge)) return false;
+  }
+  return false;
+}
+
+static bool IsWet(int tx, int tz) {
+  if (g_water <= 0 || CellAt(tx, tz) == kCellVoid || CellAt(tx, tz) == kCellWall) return false;
+  if (IsPool(tx, tz)) return !IsUpper(tx, tz) || g_bridge[tz][tx];
+  if (!IsLow(tx, tz)) return false;
+  if (dungeon_room_index == 0x10b && tz + g_org_z == kDamRow) return IsWet(tx, tz - 1);  // up to the gate
+  if (ReachesPool(tx, tz, -1, 0) || ReachesPool(tx, tz, 1, 0)) return true;
+  for (int d = -1; d <= 1; d += 2)  // the corners of the bank too
+    for (int i = 0; i < 4 && CellAt(tx, tz + i * d) == kCellLedge && IsLow(tx, tz + i * d); i++)
+      if (IsPool(tx, tz + (i + 1) * d) || ReachesPool(tx, tz + i * d, -1, 0) || ReachesPool(tx, tz + i * d, 1, 0)) return true;
+  return false;
+}
+
+static void BuildWater(void) {
+  for (int z = 0; z < g_th && g_water > 0; z++) {
+    float h = WaterHeight(z);
+    for (int x = 0; x < g_tw; x++) {
+      int x0 = x;
+      while (IsWet(x, z)) x++;
+      if (x > x0) FlatQuad(x0 * 8, x * 8, z * 8, z * 8 + 8, h, x0 * 8, x * 8, z * 8, z * 8 + 8, 1);
+      // it falls over the dam while the other side fills
+      float low = WaterHeight(z + 1);
+      for (int i = x0; i < x && low < h - 0.5f; i++)
+        if (IsWet(i, z + 1)) FrontQuad(i * 8, i * 8 + 8, z * 8 + 8, low, h, i * 8, i * 8 + 8, z * 8 + 8, z * 8 + 8 + h - low, 1, 1);
+    }
+  }
+}
+
+static void BuildSheet(void) {
+  for (int i = 0; i < g_tw * g_th && g_num_sheets; i++) {
+    int x = i % g_tw, z = i / g_tw, k = g_film[z][x] - 1;
+    if (k < 0 || CellAt(x, z) != kCellFloor || g_used[z][x]) continue;
+    float u = k % g_tw * 8, v = (g_th + k / g_tw) * 8;
+    FlatQuad(x * 8, x * 8 + 8, z * 8, z * 8 + 8, GroundAt(x * 8 + 4, z * 8 + 4) + 0.3f, u, u + 8, v, v + 8, 1);
+  }
+}
+
+// What swims is on the water, not on the floor of the pool.
+static float WaterBelow(float x, float z, float ground) {
+  return IsWet((int)x >> 3, (int)z >> 3) ? fmaxf(ground, WaterHeight((int)z >> 3)) : ground;
 }
 
 static uint8 g_scrap[kTiles][kTiles];       // a few loose tiles of floor beyond the walls
@@ -819,8 +1319,8 @@ static int NearestFloor(float x, float z, float c[2]) {
   return found;
 }
 
-// The passage below the castle counts as no dungeon for the game.
-static bool HasBlocks(void) { return (cur_palace_index_x2 != 0xff || dungeon_room_index == 0x55) && !g_open_sky; }
+// The passage below the castle and the dam before the Swamp Palace count as no dungeon for the game.
+static bool HasBlocks(void) { return cur_palace_index_x2 != 0xff || dungeon_room_index == 0 || dungeon_room_index == 0x55 || dungeon_room_index == 0x10b || dungeon_room_index == 0xf0 || dungeon_room_index == 0xe5; }
 
 // Along a wall that runs diagonally half of the outer tiles is blank. Tells
 // which corner of the tile that is, clockwise from the top left one, or -1.
@@ -835,6 +1335,12 @@ static int BlankCorner(int tx, int tz) {
   bool same = false;  // the filler may have a pattern
   for (int i = 0; i < 8 && !same; i++)
     same = IsSameColor(RoomPixel(x, z), RoomPixel((w ? tx * 8 - 8 : tx * 8 + 8) + i, z));
+  // or a line along its edge: then it is one more step of a diagonal
+  for (int i = -1; i <= 1 && !same && HasBlocks(); i += 2) {
+    int u = tx + i, v = tz + (w == n ? -i : i);
+    same = CellAt(u, v) == kCellWall && (CellAt(u - 1, v) == kCellVoid) == w && (CellAt(u + 1, v) == kCellVoid) == e &&
+           (CellAt(u, v - 1) == kCellVoid) == n && (CellAt(u, v + 1) == kCellVoid) == s;
+  }
   if (!same)
     return -1;
   return n ? (w ? 0 : 1) : (w ? 3 : 2);
@@ -980,6 +1486,19 @@ static void FindBlocks(void) {
   }
   for (int i = 0; i < g_tw * g_th; i++)
     if (g_block[i / g_tw][i % g_tw] == kSide) g_block[i / g_tw][i % g_tw] = 0;
+  // a strip between a way out and the corner of the room goes on like the front on its other side
+  for (int step = -1; step <= 1; step += 2) {
+    for (int z = 0; z < g_th; z++) {
+      for (int x = 0; x < g_tw; x++) {
+        int u = x + step;
+        if (g_block[z][x] || g_way[z][x] || g_cell[z][x] != kCellWall || u < 0 || u >= g_tw || !g_way[z][u]) continue;
+        while (u >= 0 && u < g_tw && abs(u - x) < 8 && g_way[z][u]) u += step;
+        if (BlockAt(u, z) != kNew || g_cell[z][u] != kCellWall) continue;
+        for (int j = g_block_z[z][u]; j < end[z][u]; j++)
+          if (!g_block[j][x] && !g_way[j][x] && IsMass(x, j)) g_block[j][x] = kNew, g_block_z[j][x] = g_block_z[z][u], end[j][x] = end[z][u];
+      }
+    }
+  }
   // around the corners of the floors
   for (int k = 0; k < 6; k++) {
     int step = k & 1 ? 1 : -1;
@@ -1014,6 +1533,22 @@ static void FindBlocks(void) {
   for (int z = 0; z < g_th; z++)
     for (int x = 0; x < g_tw; x++)
       g_outer[z][x] = CellAt(x, z) == kCellVoid && !g_block[z][x] && !g_scrap[z][x] && !g_way[z][x];  // not in front of a way out
+}
+
+// How much further back than on both of its sides the floor ends here, for some stairs that go
+// into the wall: the top of the wall goes straight on over them.
+static float StairNiche(int x, int z, float edge) {
+  bool found[2] = { false, false };
+  for (int k = 0; k < 2; k++) {
+    for (int i = 1; i <= 14 && !found[k]; i++) {
+      int u = k ? x + i : x - i;
+      if (u < 0 || u > g_tw) break;
+      float n[2] = { u * 8, z * 8 };
+      if (!NearestFloor(u * 8, z * 8, n) || n[1] > edge || n[1] < edge - 8) break;
+      found[k] = n[1] == edge - 8 && n[0] == u * 8;
+    }
+  }
+  return found[0] && found[1] ? 8 : 0;
 }
 
 // Bends the walls around the blocks and lays out their tops.
@@ -1065,7 +1600,7 @@ static void FoldBlocks(void) {
           }
           if (b->closed) f->p[1] = base + f->rise * (b->height - base);
           if (dz > 0) {
-            f->p[2] = c[1] + b->behind * (dx != 0 && fabsf(dx) > dz ? dz / fabsf(dx) : 1) * f->rise;
+            f->p[2] = c[1] - StairNiche(x, z, c[1]) * fminf(f->rise * 3, 1) + b->behind * (dx != 0 && fabsf(dx) > dz ? dz / fabsf(dx) : 1) * f->rise;
           } else if (f->p[2] < limit) {
             f->p[2] = limit;
             f->out[1] = fmaxf(f->out[1], kTrimWidth);
@@ -1106,6 +1641,43 @@ static void FoldBlocks(void) {
   }
 }
 
+// The top of a wall is level, although what is at its foot is not: here a walkway, there the bank
+// of a pit. Every wall gets as high as its highest part.
+static void LevelWalls(void) {
+  static uint16 wall[kTiles][kTiles], stack[kTiles * kTiles];
+  static float ground[kTiles + 1][kTiles + 1];
+  memset(wall, 0, sizeof(wall));
+  for (int s = 0, id = 0; s < g_tw * g_th; s++) {
+    if (g_cell[s / g_tw][s % g_tw] != kCellWall || wall[s / g_tw][s % g_tw]) continue;
+    int n = 0;
+    float high = 0;
+    stack[n++] = s, wall[s / g_tw][s % g_tw] = ++id;
+    for (int i = 0; i < n; i++) {
+      int x = stack[i] % g_tw, z = stack[i] / g_tw;
+      for (int k = 0; k < 9; k++) {
+        int u = x + k % 3 - 1, v = z + k / 3 - 1;
+        if (CellAt(u, v) != kCellWall || wall[v][u]) continue;
+        wall[v][u] = id, stack[n++] = v * g_tw + u;
+      }
+    }
+    for (int pass = 0; pass < 2; pass++) {
+      for (int i = 0; i < n; i++) {
+        for (int k = 0; k < 4; k++) {
+          int x = stack[i] % g_tw + (k & 1), z = stack[i] / g_tw + (k >> 1);
+          Fold *f = &g_fold[z][x];
+          if (!f->ok || f->rise <= 0) continue;
+          if (pass == 0) {
+            ground[z][x] = f->p[1] - f->rise * kWallHeight;
+            high = fmaxf(high, ground[z][x]);
+          } else {
+            f->p[1] = ground[z][x] + f->rise * (kWallHeight + high - ground[z][x]);
+          }
+        }
+      }
+    }
+  }
+}
+
 // Folds the flat drawing into place: floor stays where it is, and the slanted
 // band around it is raised into a wall.
 static void FoldWalls(void) {
@@ -1118,13 +1690,26 @@ static void FoldWalls(void) {
       float dx = px - c[0], dz = pz - c[1], d = fmaxf(fabsf(dx), fabsf(dz));
       f->rise = d > 0 ? d / (d + VoidDistance(px, pz)) : 0;
       f->p[0] = c[0] + dx * kWallLean;
-      f->p[1] = GroundAt(c[0], c[1]) + f->rise * kWallHeight;
+      float ground = GroundAt(c[0], c[1]);
+      if (HasBlocks() && dx != 0 && dz < 0) {  // around a corner that of the floor, not of its very edge
+        float g = GroundAt(c[0] - (dx > 0 ? 8 : -8), c[1] + 8);
+        if (g > ground && g < ground + 12) ground = g;
+      }
+      if (HasBlocks() && dz == 0 && dx != 0) {  // a gap in the bank along a wall does not lower its top
+        float side[2] = { ground, ground }, n[2];
+        for (int i = 0; i < 2; i++)
+          for (int j = 1; j <= 4; j++)
+            if (NearestFloor(px, pz + (i ? 8 : -8) * j, n) && n[0] == c[0]) side[i] = fmaxf(side[i], GroundAt(n[0], n[1]));
+        ground = fminf(side[0], side[1]);
+      }
+      f->p[1] = ground + f->rise * kWallHeight;
       f->p[2] = c[1] + dz * kWallLean;
       float cap = HasBlocks() ? kTrimWidth : kCapWidth;
       f->out[0] = d > 0 ? dx / d * cap : 0;
       f->out[1] = d > 0 ? dz / d * cap : 0;
     }
   }
+  if (HasBlocks() && cur_palace_index_x2 != 10) LevelWalls();  // the channels of the Swamp Palace would be hidden
   FoldBlocks();
 }
 
@@ -1186,14 +1771,14 @@ static bool FindCarvedEdge(void) {
 
 static void FindPlainWall(void) {
   g_plain_x = -1;
-  for (int k = 0; k < 4 && g_plain_edge; k++) {
+  for (int k = 0; k < 4 && (g_plain_edge || g_open_sky); k++) {
     // two wide if there is one, and above the floor rather than above a bank
     g_plain_w = 2 - (k & 1);
     for (int z = 1; z + 3 < g_th; z++) {
       for (int x = 1; x + 2 < g_tw; x++) {
         bool ok = k < 2 ? CellAt(x, z + 3) == kCellFloor : IsOpen(x, z + 3);
         for (int i = x; i < x + g_plain_w && ok; i++) {
-          ok = CellAt(i, z - 1) == kCellVoid && (!g_open_sky || RoomPixel(i * 8 + 4, z * 8 + 12) == RoomPixel(0, 0));  // open between the pillars
+          ok = CellAt(i, z - 1) == kCellVoid && (!g_open_sky || IsSameColor(RoomPixel(i * 8 + 4, z * 8 + 12), RoomPixel(0, 0)));  // open between the pillars
           for (int j = z; j < z + 3 && ok; j++) {
             const RoomObj *o = OwnerOf(i, j);
             ok = CellAt(i, j) == kCellWall && o && (g_open_sky ? TileAt(x, j) == TileAt(x + 1, j) : o->kind == 1);
@@ -1267,6 +1852,27 @@ static bool IsStretched(const float a[3], const float b[3], const float c[3]) {
   return fmaxf(x, z) > 11;
 }
 
+// Where two faces of a wall meet the joint is drawn in steps of a pixel, which come out as
+// teeth when both are raised. Each half of such a tile takes the stones of the straight wall
+// it belongs to. |x|, |z|: a spot in that half. Tells how many tiles away they are, along x
+// for a front and along z for a side, or 0.
+static int StraightWall(int tx, int tz, float x, float z, bool *front) {
+  static const int8 kSteps[] = { 2, -2, 4, -4, 6, -6, 1, -1, 3, -3 };
+  float c[2], n[2];
+  if (NearestFloor(x, z, c) == 0) return 0;
+  *front = fabsf(z - c[1]) > fabsf(x - c[0]);
+  float away = *front ? tz * 8 + 4 - c[1] : tx * 8 + 4 - c[0];
+  for (int i = 0; i < countof(kSteps); i++) {
+    int s = kSteps[i], more = s > 0 ? 2 : -2;
+    int u = tx + (*front ? s : 0), v = tz + (*front ? 0 : s), u2 = u + (*front ? more : 0), v2 = v + (*front ? 0 : more);
+    if (CellAt(u, v) != kCellWall || CellAt(u2, v2) != kCellWall || TileAt(u, v) != TileAt(u2, v2) || IsSlopeAttr(g_attr[v][u]) || g_way[v][u]) continue;
+    float px = u * 8 + 4, pz = v * 8 + 4;
+    if (NearestFloor(px, pz, n) != 1 || (*front ? n[0] != px || pz - n[1] != away : n[1] != pz || px - n[0] != away)) continue;
+    return s;
+  }
+  return 0;
+}
+
 static void EmitCell(int tx, int tz) {
   static const uint8 kAt[4][2] = { {0, 0}, {1, 0}, {1, 1}, {0, 1} };
   const Fold *f[4];
@@ -1276,6 +1882,9 @@ static void EmitCell(int tx, int tz) {
   int near = wall ? NearestFloor(tx * 8 + 4, tz * 8 + 4, c) : 0;
   if (near)
     side = c[1] < tz * 8 + 3.99f ? 0.5f : c[0] > tx * 8 + 4.01f ? 0.80f : c[0] < tx * 8 + 3.99f ? 0.88f : 0.98f;
+  // the tiles along a diagonal have the light of the ones right behind them
+  if (near == 3 && HasBlocks() && IsSlopeAttr(g_attr[tz][tx]))
+    side = IsOpen(tx, tz - 1) ? 0.5f : IsOpen(tx + 1, tz) ? 0.80f : 0.88f;
   for (int i = 0; i < 4; i++) {
     int x = tx + kAt[i][0], z = tz + kAt[i][1];
     f[i] = &g_fold[z][x];
@@ -1324,6 +1933,37 @@ static void EmitCell(int tx, int tz) {
     }
     return;
   }
+  if (wall && near != 3 && HasBlocks()) {
+    int to[2];
+    bool front[2] = { false, false };
+    for (int k = 0; k < 2; k++) {
+      int at[3] = { turn, (turn + 1 + k) & 3, (turn + 2 + k) & 3 };
+      float x = 0, z = 0;
+      for (int i = 0; i < 3; i++) x += (tx + kAt[at[i]][0]) * 8 / 3.0f, z += (tz + kAt[at[i]][1]) * 8 / 3.0f;
+      to[k] = StraightWall(tx, tz, x, z, &front[k]);
+    }
+    if (front[0] != front[1] && (to[0] || to[1])) {
+      for (int k = 0; k < 2; k++) {
+        for (int i = 0; i < 3; i++) {
+          int j = i ? (turn + i + k) & 3 : turn;
+          Put(p[j][0], p[j][1], p[j][2], uv[j][0] + (front[k] ? to[k] * 8 : 0), uv[j][1] + (front[k] ? 0 : to[k] * 8), shade[j]);
+        }
+      }
+      return;
+    }
+  }
+  // along a diagonal one half of the tile is still the bank: it has the light and the stones of the bank
+  if (wall && base == 3 && IsSlopeAttr(g_attr[tz][tx]) && g_attr[tz][tx]) {
+    for (int k = 0; k < 2; k++) {
+      int at[3] = { turn, (turn + 1 + k) & 3, (turn + 2 + k) & 3 };
+      bool flat = f[at[0]]->rise <= 0 && f[at[1]]->rise <= 0 && f[at[2]]->rise <= 0;
+      for (int i = 0; i < 3; i++) {
+        int j = at[i];
+        Put(p[j][0], p[j][1], p[j][2], flat ? (tx + kAt[j][0]) * 8 : uv[j][0], flat ? (tz + kAt[j][1]) * 8 : uv[j][1], flat ? WallShade(p[j], 0, 1.0f) : shade[j]);
+      }
+    }
+    return;
+  }
   if (turn) {
     float p2[4][3], uv2[4][2], s2[4];
     for (int i = 0; i < 4; i++) {
@@ -1369,11 +2009,28 @@ static void SlabFace(float x0, float x1, float z, float h) {
   FrontQuad(x0, x1, z, h - kSlab, h, g_edge_u, g_edge_u, g_edge_v, g_edge_v, 0.50f, 0.22f);
 }
 
+// The end of a wall where the room is cut off, between two points of its upper rim. In a dungeon
+// it is the inside of the block, as dark as its top: in the color of the molding there would be
+// splinters next to a way out.
+static void WallEnd(const float a[3], const float b[3], float low, int tx, int tz) {
+  int id = BlockAt(tx, tz);
+  for (int k = 1; k <= 3 && !id; k++) id = BlockAt(tx - k, tz) ? BlockAt(tx - k, tz) : BlockAt(tx + k, tz);
+  if (!id) {
+    CutFace(a, b, low, 1);
+    SlabFace(fminf(a[0], b[0]), fmaxf(a[0], b[0]), fmaxf(a[2], b[2]), low);
+    return;
+  }
+  float s = g_blocks[id].closed ? -1 : -2, u = g_edge_u, v = g_edge_v;
+  Quad((float[4][3]){ {a[0], a[1], a[2]}, {b[0], b[1], b[2]}, {b[0], low - kSlab, b[2]}, {a[0], low - kSlab, a[2]} },
+       (float[4][2]){ {u, v}, {u, v}, {u, v}, {u, v} }, (float[4]){ s, s, s, s });
+}
+
 // The piece of it between two points of the wall. In a dungeon it is a molding: a line
 // of shadow, a lit edge, the flat part, and the dark where it meets the top of the block.
 // It goes down a little towards the inside, so that where two pieces of it cross the one
 // whose edge is closer is seen, and they meet in a clean corner.
-static void CapQuad(const Fold *a, const Fold *b, const float uv[4][2]) {
+// |miter|: where the outer edge is at each end, if known.
+static void CapQuad(const Fold *a, const Fold *b, const float uv[4][2], const float (*miter)[2]) {
   static const float kAt[5] = { 0, 0.10f, 0.28f, 0.80f, 1 }, kShade[4] = { 0.60f, 1.18f, 0.92f, 0.46f };
   if (!HasBlocks()) {
     Quad((float[4][3]){ {a->p[0] + a->out[0], a->p[1], a->p[2] + a->out[1]}, {b->p[0] + b->out[0], b->p[1], b->p[2] + b->out[1]},
@@ -1393,12 +2050,69 @@ static void CapQuad(const Fold *a, const Fold *b, const float uv[4][2]) {
       // as far along the wall as the corner with the next piece
       float along = (f->out[0] * dx + f->out[1] * dz) / len;
       along = first ? fminf(along, 0) : fmaxf(along, 0);
-      q[k][0] = f->p[0] + (nx * kTrimWidth + dx / len * along) * t, q[k][1] = f->p[1] - t;
-      q[k][2] = f->p[2] + (nz * kTrimWidth + dz / len * along) * t;
+      float ox = nx * kTrimWidth + dx / len * along, oz = nz * kTrimWidth + dz / len * along;
+      if (miter && (miter[!first][0] || miter[!first][1])) ox = miter[!first][0], oz = miter[!first][1];
+      q[k][0] = f->p[0] + ox * t, q[k][1] = f->p[1] - t, q[k][2] = f->p[2] + oz * t;
       for (int j = 0; j < 2; j++) w[k][j] = uv[3 - k][j] + (uv[k][j] - uv[3 - k][j]) * t;
     }
     Quad(q, w, (float[4]){ s, s, s, s });
   }
+}
+
+// The pieces of molding wait until all are known: two that meet share the line of their joint,
+// or else there would be spikes and gaps where a diagonal begins.
+typedef struct Trim { Fold *a, *b; float uv[4][2]; int vx, vz; } Trim;
+static Trim g_trims[kTiles * kTiles];
+static int g_num_trims;
+
+static void AddTrim(Fold *a, Fold *b, const float uv[4][2], int vx, int vz) {
+  if (!HasBlocks() || g_num_trims >= countof(g_trims)) {
+    CapQuad(a, b, uv, NULL);
+    return;
+  }
+  Trim *t = &g_trims[g_num_trims++];
+  t->a = a, t->b = b, t->vx = vx, t->vz = vz;
+  memcpy(t->uv, uv, sizeof(t->uv));
+}
+
+static void EmitTrims(void) {
+  // the directions the pieces at each corner look to, by the side of the corner they are on
+  static float sum[kTiles + 1][kTiles + 1][4][2];
+  static uint8 count[kTiles + 1][kTiles + 1][4];
+  memset(sum, 0, sizeof(sum));
+  memset(count, 0, sizeof(count));
+  for (int pass = 0; pass < 2; pass++) {
+    for (int i = 0; i < g_num_trims; i++) {
+      Trim *t = &g_trims[i];
+      const Fold *a = t->a, *b = t->b;
+      float dx = b->p[0] - a->p[0], dz = b->p[2] - a->p[2], len = sqrtf(dx * dx + dz * dz), miter[2][2] = { {0} };
+      if (len < 0.05f) continue;
+      float nx = -dz / len, nz = dx / len;
+      if (nx * (a->out[0] + b->out[0]) + nz * (a->out[1] + b->out[1]) < 0) nx = -nx, nz = -nz;
+      for (int e = 0; e < 2; e++) {
+        int at = (int)((e ? b : a) - &g_fold[0][0]), z = at / (kTiles + 1), x = at % (kTiles + 1);
+        int q = (t->vx >= x) + (t->vz >= z) * 2;
+        float (*n)[2] = sum[z][x];
+        uint8 *c = count[z][x];
+        if (pass == 0) {
+          n[q][0] += nx, n[q][1] += nz, c[q]++;
+          continue;
+        }
+        int all = c[0] + c[1] + c[2] + c[3];
+        // two walls that only touch there: each has its own end
+        bool touch = all == 2 && c[3 - q] && CellAt(x - !(q & 1), z - (q < 2 ? 0 : 1)) != kCellVoid && CellAt(x - (q & 1), z - (q < 2 ? 1 : 0)) != kCellVoid;
+        if ((all > 2 && c[q] == 1) || touch) miter[e][0] = nx * kTrimWidth, miter[e][1] = nz * kTrimWidth;  // ends there
+        if ((all != 2 && c[q] != 2) || touch) continue;
+        float sx = all == 2 ? n[0][0] + n[1][0] + n[2][0] + n[3][0] : n[q][0];
+        float sz = all == 2 ? n[0][1] + n[1][1] + n[2][1] + n[3][1] : n[q][1];
+        float k = (sx * sx + sz * sz) / 2;  // 1 + the cosine between both
+        if (k < 0.3f) continue;
+        miter[e][0] = sx / k * kTrimWidth, miter[e][1] = sz / k * kTrimWidth;
+      }
+      if (pass) CapQuad(a, b, t->uv, miter);
+    }
+  }
+  g_num_trims = 0;
 }
 
 // The flat top of a block, in the color of the surroundings, and its side where it ends
@@ -1431,10 +2145,10 @@ static void EmitPassage(int tx, int tz) {
     int u = k ? tx + 1 : tx - 1, x = tx + k;
     if (!BlockAt(u, tz)) continue;
     const Fold *a = &g_fold[tz][x], *b = &g_fold[tz + 1][x];
-    float s0 = 0.34f - 0.20f * a->rise, s1 = 0.34f - 0.20f * b->rise;
+    float s = g_blocks[BlockAt(u, tz)].closed ? -1 : -2;  // as dark as the top of the block, or else it looks like a wedge
     if (a->ok && b->ok)
       Quad((float[4][3]){ {a->p[0], a->p[1], a->p[2]}, {b->p[0], b->p[1], b->p[2]}, {b->p[0], h, b->p[2]}, {a->p[0], h, a->p[2]} },
-           (float[4][2]){ {g_edge_u, g_edge_v}, {g_edge_u, g_edge_v}, {g_edge_u, g_edge_v}, {g_edge_u, g_edge_v} }, (float[4]){ s0, s1, s1, s0 });
+           (float[4][2]){ {g_edge_u, g_edge_v}, {g_edge_u, g_edge_v}, {g_edge_u, g_edge_v}, {g_edge_u, g_edge_v} }, (float[4]){ s, s, s, s });
   }
   if (tz + 1 < g_th && g_way[tz + 1][tx] && g_cell[tz + 1][tx] == kCellWall) return;
   float z0 = tz * 8 + 8, z1 = z0;
@@ -1453,20 +2167,20 @@ static void EmitCap(int tx, int tz, bool cut) {
   int blank = BlankCorner(tx, tz);
   if (blank >= 0) {
     const uint8 *ka = kAt[(blank + 3) & 3], *kb = kAt[(blank + 1) & 3];
-    const Fold *a = &g_fold[tz + ka[1]][tx + ka[0]], *b = &g_fold[tz + kb[1]][tx + kb[0]];
+    Fold *a = &g_fold[tz + ka[1]][tx + ka[0]], *b = &g_fold[tz + kb[1]][tx + kb[0]];
     if (!a->ok || !b->ok) return;
     float ix = kAt[(blank + 2) & 3][0] * 2 - 1, iz = kAt[(blank + 2) & 3][1] * 2 - 1;
     float ax = (tx + ka[0]) * 8, az = (tz + ka[1]) * 8, bx = (tx + kb[0]) * 8, bz = (tz + kb[1]) * 8;
     float uv[4][2] = { {ax + ix, az + iz}, {bx + ix, bz + iz}, {bx + ix * 4, bz + iz * 4}, {ax + ix * 4, az + iz * 4} };
     if (g_plain_edge || g_plain_trim)
       for (int i = 0; i < 4; i++) uv[i][0] = g_edge_u, uv[i][1] = g_edge_v;
-    CapQuad(a, b, uv);
+    AddTrim(a, b, uv, tx, tz);
     return;
   }
   for (int k = 0; k < 4; k++) {
     if (CellAt(tx + kTo[k][0], tz + kTo[k][1]) != kCellVoid)
       continue;
-    const Fold *a = &g_fold[tz + kSide[k][1]][tx + kSide[k][0]], *b = &g_fold[tz + kSide[k][3]][tx + kSide[k][2]];
+    Fold *a = &g_fold[tz + kSide[k][1]][tx + kSide[k][0]], *b = &g_fold[tz + kSide[k][3]][tx + kSide[k][2]];
     if (!a->ok || !b->ok || a->rise < 0.99f || b->rise < 0.99f ||
         fabsf(a->p[0] - b->p[0]) + fabsf(a->p[2] - b->p[2]) > (HasBlocks() ? 72 : 40))
       continue;
@@ -1479,14 +2193,13 @@ static void EmitCap(int tx, int tz, bool cut) {
       uv[i][0] = g_plain_edge || g_plain_trim ? g_edge_u : iz ? (tx + kSide[k][second ? 2 : 0]) * 8 : ex + 0.5f + ix * n;
       uv[i][1] = g_plain_edge || g_plain_trim ? g_edge_v : ix ? (tz + kSide[k][second ? 3 : 1]) * 8 : ez + 0.5f + iz * n;
     }
-    CapQuad(a, b, uv);
+    AddTrim(a, b, uv, tx + kTo[k][0], tz + kTo[k][1]);
     if (cut && (k == 1 || k == 3)) {
       const Fold *f = k == 3 ? a : b;
       float o[3] = { f->p[0] + f->out[0], f->p[1], f->p[2] };
       float low = f->p[1] - kWallHeight;
-      if (k == 3) CutFace(o, f->p, low, 1);
-      else CutFace(f->p, o, low, 1);
-      SlabFace(fminf(o[0], f->p[0]), fmaxf(o[0], f->p[0]), o[2], low);
+      if (k == 3) WallEnd(o, f->p, low, tx, tz);
+      else WallEnd(f->p, o, low, tx, tz);
     }
   }
 }
@@ -1561,7 +2274,8 @@ static const ObjShape *ShapeOf(int kind) {
 }
 
 static void AddSpot(float x, float y, float z, float power, float r, float g, float b) {
-  if (g_num_spots < kMaxSpots) {
+  if (g_num_spots < kMaxTorches) {
+    g_spot_own[g_num_spots][0] = g_spot_own[g_num_spots][1] = 0;
     float *p = g_spot[g_num_spots], *c = g_spot_color[g_num_spots++];
     p[0] = x, p[1] = y, p[2] = z, p[3] = power;
     c[0] = r, c[1] = g, c[2] = b;
@@ -1591,6 +2305,7 @@ static void EmitBox(int tx, int tz, int tw, int th, const ObjShape *s) {
   float base = GroundAt((x0 + x1) / 2, z1 - 4), h = base + s->height;
   float vf = z1 - IntMin(s->front, th * 8 - 2);  // where the front starts in the drawing
   float zb = s->depth ? z1 - s->depth : z0;
+  int first = g_nvtx, spots = g_num_spots;
   FlatQuad(x0, x1, zb, z1, h, x0, x1, z0, vf, 1.06f);
   FrontQuad(x0, x1, z1, base, h, x0, x1, vf, z1, 0.90f, 0.72f);
   SideQuad(x0, zb, z1, base, h, x0 + 1.5f, z0, vf, 0.62f);
@@ -1606,11 +2321,12 @@ static void EmitBox(int tx, int tz, int tw, int th, const ObjShape *s) {
   }
   if (s->flags & kObjLight)
     AddSpot((x0 + x1) / 2, h + 7, (zb + z1) / 2, 1, 1.0f, 0.62f, 0.28f);
-  if (s->kind == 0x401 && g_num_spots < kMaxSpots) {
+  if (s->kind == 0x401 && g_num_spots < kMaxTorches) {
     g_torch[g_num_torches].spot = g_num_spots;
     g_torch[g_num_torches].x = g_org_x + tx, g_torch[g_num_torches++].z = g_org_z + tz;
     AddSpot((x0 + x1) / 2, h + 7, (zb + z1) / 2, 0, 1.0f, 0.62f, 0.28f);
   }
+  for (int i = spots; i < g_num_spots; i++) g_spot_own[i][0] = first, g_spot_own[i][1] = g_nvtx;
 }
 
 // Round, with the drawing laid over it from where the camera looks.
@@ -1752,6 +2468,9 @@ static int FurnitureAt(int tx, int tz) {
   return i;
 }
 
+static struct { int x, z, first, end; } g_rails[128];  // their boxes in g_vtx, and the first tile of each
+static int g_num_rails;
+
 static void EmitFurniture(int tx, int tz) {
   static const ObjShape kOther = { 0, 0, 0, 2, 8 };
   int id = FurnitureAt(tx, tz);
@@ -1762,7 +2481,7 @@ static void EmitFurniture(int tx, int tz) {
   }
   // the first tile is the top left one of what is left of the object
   int w = 1, h = 1;
-#define FREE(i, j) (CellAt(i, j) == kCellFloor && !g_used[j][i] && FurnitureAt(i, j) == id)
+#define FREE(i, j) (CellAt(i, j) == kCellFloor && !g_used[j][i] && FurnitureAt(i, j) == id && (!IsRailing(tx, tz) || g_level[j][i] == g_level[tz][tx]))
   while ((!s->w || w < s->w) && FREE(tx + w, tz)) w++;
   for (; !s->h || h < s->h; h++) {
     bool full = true;
@@ -1780,7 +2499,19 @@ static void EmitFurniture(int tx, int tz) {
     EmitOpenChest(tx, tz);
     return;
   }
+  // a low table where pots stand right behind it, or it would hide them
+  ObjShape low = *s;
+  for (int i = 0; i < w && tz > 0 && s->kind == 0xdd; i++) {
+    int id2 = CellAt(tx + i, tz - 1) == kCellFloor ? FurnitureAt(tx + i, tz - 1) : 0;
+    if (id2 && g_objs[id2 - 1].kind == 0x22f) low.height = 3, low.front = 12;
+  }
+  s = &low;
+  int first = g_nvtx;
   EmitBox(tx, tz, w, h, s);
+  if (IsRailing(tx, tz) && g_num_rails < countof(g_rails)) {
+    g_rails[g_num_rails].x = tx, g_rails[g_num_rails].z = tz;
+    g_rails[g_num_rails].first = first, g_rails[g_num_rails++].end = g_nvtx;
+  }
   if (s->depth)
     for (int z = tz; z < tz + h; z++)
       for (int x = tx; x < tx + w; x++)
@@ -1803,6 +2534,104 @@ static void AddWallCandles(void) {
       AddSpot(p[0], p[1] + 6, p[2] + 14, 2.2f, 1.0f, 0.62f, 0.28f);
     }
   }
+  // the same on the walls to the sides: 0x7f in the west, 0x80 in the east
+  for (int n = 0; n < g_num_objs; n++) {
+    const RoomObj *o = &g_objs[n];
+    int dir = o->kind == 0x7f ? 1 : o->kind == 0x80 ? -1 : 0, x = (dir > 0 ? o->x1 : o->x0) - g_org_x;
+    if (!dir || x < 0 || x >= g_tw)
+      continue;
+    for (int z = o->z0 - g_org_z; z + 4 <= o->z1 - g_org_z; z += 12) {
+      if (z < 0 || z + 4 > g_th || CellAt(dir > 0 ? x - 1 : x, z + 2) != kCellWall || !g_fold[z + 2][x].ok)
+        continue;
+      const float *p = g_fold[z + 2][x].p;
+      AddSpot(p[0] + dir * 14, p[1] + 6, p[2], 2.2f, 1.0f, 0.62f, 0.28f);
+    }
+  }
+}
+
+// Only the castle has them: 0x76 in the west, 0x77 in the east, one every eight tiles.
+static void FindPanes(void) {
+  g_num_panes = 0;
+  if (cur_palace_index_x2 != 2 || (int8)dung_cur_floor < 0) return;
+  for (int n = 0; n < g_num_objs && g_num_panes < countof(g_panes); n++) {
+    const RoomObj *o = &g_objs[n];
+    int side = o->kind == 0x76 ? 1 : o->kind == 0x77 ? -1 : 0;
+    int x0 = o->x0 - g_org_x, x1 = o->x1 - g_org_x, z = o->z0 - g_org_z, count = (o->z1 - o->z0 + 4) / 8;
+    while (z < 0 && count > 0) z += 8, count--;  // part of the room may not be shown
+    while (count > 0 && z + (count - 1) * 8 + 4 > g_th) count--;
+    if (!side || o->bg1 || x0 < 0 || x1 > g_tw || count < 1)
+      continue;
+    const Fold *top = &g_fold[z + 2][side > 0 ? x0 : x1], *foot = &g_fold[z + 2][side > 0 ? x1 : x0];
+    if (!top->ok || !foot->ok || top->p[1] < foot->p[1] + 20) continue;
+    // the glass is in the middle of the drawing
+    float h = top->p[1] - foot->p[1];
+    g_panes[g_num_panes++] = (Panes){ (top->p[0] + foot->p[0]) * 0.5f, foot->p[1] + h * 0.20f, foot->p[1] + h * 0.70f, z * 8 + 6, side, count };
+  }
+}
+
+// Whether there are two floors to walk on, one well above the other.
+static bool g_two_floors;
+static void FindDepths(void) {
+  int low = 0, high = 0;
+  for (int z = 0; z < g_th; z++)
+    for (int x = 0; x < g_tw; x++)
+      if (g_cell[z][x] == kCellFloor && IsFloorAttr(g_attr[z][x])) {
+        float h = GroundAt(x * 8 + 4, z * 8 + 4);
+        low += h < 1, high += h > kLedge - 1;
+      }
+  g_two_floors = low >= 40 && high >= 40;
+}
+
+// The floor further down is also seen from further away: whoever is there looks smaller.
+static float SizeAt(float ground) {
+  return g_world || !g_two_floors ? 1 : 0.90f + 0.10f * fminf(fmaxf(ground / kLedge, 0), 1);
+}
+
+// It takes a quarter of a second to change, also for who falls or flies from one floor to the other.
+static float FollowSize(int who, float ground) {
+  static float size[64];
+  static int seen[64], room = -1;
+  float to = SizeAt(ground);
+  if (who <= 0 || who >= countof(size)) return to;
+  if (room != dungeon_room_index) memset(seen, 0, sizeof(seen)), room = dungeon_room_index;
+  if (seen[who] == g_ticks + 1) return size[who];  // another part of him
+  float step = seen[who] && seen[who] == g_ticks ? 0.1f / 15 : 1;
+  seen[who] = g_ticks + 1;
+  return size[who] += fmaxf(fminf(to - size[who], step), -step);
+}
+
+// While it rains there is a flash now and then: a short one, and a longer one after it.
+static void UpdateStrike(bool restart) {
+  static int wait;
+  if (restart) wait = 100, g_strike = 0, g_strike_age = -1;
+  if (!g_num_panes || sram_progress_indicator >= 2) {
+    g_strike = 0, g_strike_age = -1;
+    return;
+  }
+  if (g_strike_age < 0) {
+    if (--wait > 0) return;
+    uint32 v = (uint32)g_ticks * 2654435761u;
+    v ^= v >> 15;
+    wait = 280 + (v >> 4) % 420, g_strike_age = 0;
+    // through the windows nearest to him, those that are seen best
+    float best = 1e9f;
+    for (int i = 0; i < g_num_panes; i++) {
+      float d = fabsf(g_panes[i].x - g_link_at[0]);
+      if (d < best) best = d, g_strike_row = i;
+    }
+  }
+  int a = g_strike_age++;
+  bool dim = enhanced_features0 & kFeatures0_DimFlashes;
+  if (dim) g_strike = a < 10 ? a * 0.035f : g_strike * 0.93f;
+  else if (a < 3) g_strike = 0.35f + a * 0.2f;
+  else if (a < 9) g_strike *= 0.72f;
+  else if (a < 12) g_strike = fminf(g_strike + 0.42f, 1);
+  else g_strike *= 0.92f;
+  if (a > 12 && g_strike < 0.02f) g_strike = 0, g_strike_age = -1;
+}
+
+static void StrikeDir(float dir[3]) {
+  dir[0] = 0.76f * g_panes[g_strike_row].side, dir[1] = -0.61f, dir[2] = 0.22f;
 }
 
 // Where a wall in front runs diagonally only the half of the tile that is floor
@@ -1905,7 +2734,7 @@ static void EmitSlide(void) {
     Fold q[2] = { { .p = { top, kWallHeight + 1, zn }, .out = { -side * kTrimWidth, -kTrimWidth } }, { .p = { top, kWallHeight + 1, z1 + (meets ? kBehind : goes_on ? kWallBand * kWallLean : 0) }, .out = { -side * kTrimWidth, goes_on || meets ? kTrimWidth : 0 } } };
     float s[4] = { -2, -2, -2, -2 }, h = kWallHeight + (meets ? 1.5f : 0), hide = fminf((top - far) * side, kWallBand + kTrimWidth) + (meets ? kTrimWidth + 4 : 0);
     float x1 = far - side * hide, z2 = z1 + (meets ? kBehind + kTrimWidth + 4 : kWallBand), zb = zn - kTrimWidth - 4;
-    CapQuad(&q[0], &q[1], (float[4][2]){ {u, v}, {u, v}, {u, v}, {u, v} });
+    CapQuad(&q[0], &q[1], (float[4][2]){ {u, v}, {u, v}, {u, v}, {u, v} }, NULL);
     // where it ends
     if (!goes_on && !meets) {
       Quad((float[4][3]){ {rim, h, z1}, {top, h, z1}, {x0, 0, z1}, {rim, 0, z1} }, (float[4][2]){ {u, v}, {u, v}, {u, v}, {u, v} },
@@ -1926,7 +2755,7 @@ static void EmitSlide(void) {
 static void FindWindow(void) {
   g_sun_power = 0;
   if (cur_palace_index_x2 != 0xff && cur_palace_index_x2 > 2) return;  // ornaments there
-  for (int n = 0; n < g_num_objs && !g_sun_power; n++) {
+  for (int n = 0; n < g_num_objs && !g_sun_power && dungeon_room_index; n++) {
     const RoomObj *o = &g_objs[n];
     int tx = o->x0 - g_org_x, z0 = o->z0 - g_org_z, z1 = o->z1 - g_org_z, col = tx;
     if (o->kind != 0x76 || o->bg1 || tx < 0 || tx >= g_tw || z0 < 0 || z1 > g_th)
@@ -1988,10 +2817,12 @@ static void BuildRoom(void) {
   memset(g_used, 0, sizeof(g_used));
   memset(g_surface, 0, sizeof(g_surface));
   memset(g_box_len, 0, sizeof(g_box_len));
+  g_num_rails = 0;
   g_fire_power = 0;
   g_num_spots = g_num_torches = 0;
   g_pot_x = -1;
   FindLevels();
+  LowerRailings();
   FindGround();
   FindWaysOut();
   FindBlocks();
@@ -2020,7 +2851,8 @@ static void BuildRoom(void) {
         g_edge_u = x * 8 + 1.5f, g_edge_v = z * 8 + 4;
     }
   }
-  g_carved = !g_plain_edge && HasBlocks() && FindCarvedEdge();
+  if (g_to_edge) g_plain_edge = false;
+  g_carved = !g_plain_edge && !g_to_edge && HasBlocks() && FindCarvedEdge();
   g_plain_edge |= g_carved;
   g_plain_trim = !g_plain_edge && HasBlocks() && FindTrimColor();
   FindPlainWall();
@@ -2030,6 +2862,8 @@ static void BuildRoom(void) {
       if (g_way[z][x] && g_cell[z][x] == kCellWall) g_used[z][x] |= 4;
 
   AddWallCandles();
+  FindPanes();
+  FindDepths();
   EmitWallProps();
   for (int z = 0; z < g_th; z++)
     for (int x = 0; x < g_tw; x++)
@@ -2038,6 +2872,8 @@ static void BuildRoom(void) {
         const ObjShape *s = o ? ShapeOf(o->kind) : NULL;
         // upright things may start above what can be bumped into; the corners of the slope
         // around a pit only look like something solid
+        // where the gate of the dam has slid away there is the floor of the channel again
+        if (o && o->kind == 0x137 && z + 8 < g_th && TileAt(x, z) == TileAt(x, z + 8)) continue;
         if (!(o && o->kind >= 0x225 && o->kind <= 0x228) &&
             (IsSolidAttr(g_attr[z][x]) || (s && s->depth && z + 1 < g_th && IsSolidAttr(g_attr[z + 1][x]) && OwnerOf(x, z + 1) == o)))
           EmitFurniture(x, z);
@@ -2072,8 +2908,7 @@ static void BuildRoom(void) {
           const Fold *a = &g_fold[z + 1][x], *b = &g_fold[z + 1][x + 1];
           if (below_cut && a->ok && b->ok && fabsf(a->p[0] - b->p[0]) + fabsf(a->p[2] - b->p[2]) < 40) {
             float low = fminf(a->p[1] - a->rise * kWallHeight, b->p[1] - b->rise * kWallHeight);
-            CutFace(a->p, b->p, low, 1);
-            SlabFace(a->p[0], b->p[0], fmaxf(a->p[2], b->p[2]), low);
+            WallEnd(a->p, b->p, low, x, z);
           }
         } else {
           if (below_cut && !(z + 1 < g_th && (g_used[z + 1][x] & 4)))
@@ -2095,6 +2930,34 @@ static void BuildRoom(void) {
       }
     }
   }
+  EmitTrims();
+}
+
+// The railings around the sunken floors are drawn from above, and nobody is ever over
+// them. They get a second depth, that of a fence that stands where they end in the south.
+static void BuildRailings(void) {
+  for (int m = 0; m < 4 * g_num_rails; m++) {
+    int n = m % g_num_rails, i = g_rails[n].first + (3 - m / g_num_rails) * 6;  // the sides first, the tops last, see DrawRailings
+    if (i + 6 > g_rails[n].end) continue;
+    const Vtx *q = &g_vtx[i];  // corners 0, 1, 2 and 5, see Quad; a strip for every tile, as they don't all end together
+    const Vtx c[4] = { q[0], q[1], q[2], q[5] };
+    int strips = IntMax((int)(fabsf(c[1].x - c[0].x) / 8 + 0.5f), 1);
+    for (int k = 0; k < strips; k++) {
+      float a = (float)k / strips, b = (k + 1.0f) / strips, mid = c[0].x + (c[1].x - c[0].x) * (a + b) * 0.5f;
+      int x = IntMax((int)mid >> 3, g_rails[n].x), z = g_rails[n].z;
+      while (x > g_rails[n].x && !IsRailing(x, z)) x--;
+      while (IsRailing(x, z + 1)) z++;
+      const float at[6][2] = { {a, 0}, {b, 0}, {b, 1}, {a, 0}, {b, 1}, {a, 1} };
+      for (int j = 0; j < 6; j++) {
+        float s = at[j][0], t = at[j][1];
+#define MIX(f) ((c[0].f + (c[1].f - c[0].f) * s) * (1 - t) + (c[3].f + (c[2].f - c[3].f) * s) * t)
+        Put(MIX(x), MIX(y), MIX(z), MIX(u), MIX(v), MIX(shade));
+#undef MIX
+        Vtx *v = &g_vtx[g_nvtx - 1];
+        v->back = fmaxf(z * 8 + 6 - v->z, 0);  // the figures are 2 before their line too
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------- sprites
@@ -2113,7 +2976,11 @@ static int FindGroup(int *parent, int i) {
 }
 
 static float WorldHeight(float x, float y);
+static bool IsSky(float y);
+static float StandHeight(float x, float y);
 static float WorldFootZ(float x, float foot, float air);
+static bool IsGate(int x, int y);
+static void HideByGate(uint8 *cell, int size, int x, int y);
 static int LinkAir(void);
 static void CameraEye(float eye[3]);
 static int LinkX(void) { return g_world ? link_x_coord : (link_x_coord & 0x1ff) - g_org_x * 8; }
@@ -2202,7 +3069,7 @@ static bool IsShadowPiece(const uint8 *cell, int size, int *center) {
 
 // Figures of the areas around, and those too far for the game to care: still
 // until it brings them to life.
-enum { kStillCells = kAtlasW / 16 * (kAtlasH / 16) - 128 };
+enum { kStillCells = kAtlasW / 16 * (kAtlasH / 16) - 128 - 1 };  // the last one has the colors of the skulls
 typedef struct Still { int first, num; float cx, w, foot, base, line; } Still;
 static Still g_still[96];
 static struct { float x, y; int size; } g_still_pc[kStillCells];
@@ -2211,9 +3078,10 @@ static int g_num_still;
 static void PlaceStill(void) {
   int cells = 0;
   const WorldArea *a;
+  float far = fmaxf(g_zoom, 1), side = 80 + 260 * far;
   g_num_still = 0;
   for (int n = 0; (a = World_FiguresAt(n)) != NULL; n++) {
-    if (a->org_x > g_cam_x + 340 || a->org_x + a->tiles * 8 < g_cam_x - 340) continue;
+    if (a->org_x > g_cam_x + side || a->org_x + a->tiles * 8 < g_cam_x - side) continue;
     const uint16 *raw = World_SpriteColors(a);
     uint8 colors[128][3];
     for (int i = 0; i < 128; i++) BuildColor(128 + i, raw[i], colors[i]);
@@ -2222,7 +3090,8 @@ static void PlaceStill(void) {
       int i0 = i;
       while (i < a->num_pieces && a->pieces[i].who == k) i++;
       float x = f->x, y = f->y, z = (y + WorldHeight(x + 8, y + 8)) * kDepthScale;
-      if ((f->active && !f->apart) || f->gone || fabsf(x - g_cam_x) > 340 || z < g_cam_z - 460 || z > g_cam_z + 330) continue;
+      if (IsSky(y)) continue;
+      if ((f->active && !f->apart) || f->gone || fabsf(x - g_cam_x) > side || z < g_cam_z - 460 * far || z > g_cam_z + 330 * far) continue;
       if (cells + i - i0 > kStillCells || g_num_still == countof(g_still)) return;
       Still *s = &g_still[g_num_still++];
       float left = 10000, right = 0;
@@ -2255,7 +3124,7 @@ static void PlaceStill(void) {
       if (!s->num) { g_num_still--; continue; }
       if (ground >= 0) s->foot = ground;
       s->cx = (left + right) * 0.5f, s->w = (right - left) * 0.5f + 1;
-      s->base = WorldHeight(s->cx, s->foot - 3) * kHeightScale;
+      s->base = StandHeight(s->cx, s->foot - 3) * kHeightScale;
       s->line = WorldFootZ(s->cx, s->foot - 3, 0) + 3;
       float d = s->w * 0.55f;
       FlatQuad(s->cx - s->w, s->cx + s->w, s->line - 3 - d, s->line - 3 + d, s->base + 1, -1, 1, -1, 1, 0.4f);
@@ -2351,6 +3220,72 @@ static bool FindDoorway(int x, int y, float *edge, float *floor) {
   return true;
 }
 
+// The same through a bank at the side of a sunken floor, painted on its slope.
+typedef struct SideDoor {
+  int dir;             // 1: the bank is to the west of its floor, -1: to the east
+  float foot, slope;   // where the floor ends, and how fast the bank gets higher from there
+  float x0, x1, z0, z1;  // the opening
+} SideDoor;
+
+static bool IsDoorAttr(int tx, int tz) {
+  return CellAt(tx, tz) == kCellLedge && (g_attr[tz][tx] & 0xf0) == 0x80 && !IsStairs(tx, tz);
+}
+
+static bool FindSideDoor(int x, int y, SideDoor *d) {
+  int tx = x >> 3, tz = y >> 3;
+  for (int i = 0; i < 18; i++) {
+    int dir = i & 1 ? -1 : 1, door = tx + dir * (i >> 1);  // looks for the tile next to the floor
+    // from the floor only what is close by; from within the wall no floor on the way
+    if ((i >> 1) && CellAt(door - dir, tz) == kCellFloor) { dir = -dir; if (i >> 1 > 2) continue; }
+    if (!IsDoorAttr(door, tz) || CellAt(door + dir, tz) != kCellFloor) continue;
+    int last = door, up = tz, down = tz;
+    while (IsDoorAttr(last - dir, tz)) last -= dir;
+    while (IsDoorAttr(door, up - 1)) up--;
+    while (IsDoorAttr(door, down + 1)) down++;
+    float edge = dir > 0 ? last * 8 : last * 8 + 8;
+    d->dir = dir, d->foot = dir > 0 ? door * 8 + 8 : door * 8;
+    float h0 = GroundAt(d->foot, tz * 8 + 4), h1 = GroundAt(edge, tz * 8 + 4);
+    if (h1 <= h0) continue;
+    d->slope = (h1 - h0) / fabsf(edge - d->foot);
+    // the dark goes on into the tiles with the frame
+    int cx = (int)edge + (dir > 0 ? 4 : -5), cz = (up + down + 1) * 4, dark = RoomPixel(cx, cz), z0 = up * 8, z1 = down * 8 + 8;
+    for (int n = 0; n < 8 && RoomPixel(cx, z0 - 1) == dark; n++) z0--;
+    for (int n = 0; n < 8 && RoomPixel(cx, z1) == dark; n++) z1++;
+    for (int n = 0; n < 8 && RoomPixel((int)edge - (dir > 0), cz) == dark; n++) edge -= dir;
+    d->x0 = fminf(edge, d->foot), d->x1 = fmaxf(edge, d->foot), d->z0 = z0, d->z1 = z1;
+    return true;
+  }
+  return false;
+}
+
+// Takes from a piece of a figure on his way through what the wall hides: he is seen
+// only through the opening. (x, h, z) is the upper left corner of the piece.
+static void HideBySideDoor(uint8 *cell, int size, float x, float h, float z, float stretch, const SideDoor *d, float cx) {
+  float eye[3], in = (d->foot - cx) * d->dir;  // how far he is in
+  float z0 = d->z0 - fminf(fmaxf(20 - in * 1.7f, 0), 20);  // the upper edge closes over him bit by bit
+  CameraEye(eye);
+  for (int i = 0; i < size * size; i++) {
+    float px = x + i % size + 0.5f, ph = h - (i / size + 0.5f) * stretch;
+    float t = (d->slope * d->dir * (d->foot - eye[0]) - eye[1]) / (ph - eye[1] + d->slope * d->dir * (px - eye[0]));
+    float rx = eye[0] + (px - eye[0]) * t, rz = eye[2] + (z - eye[2]) * t;
+    bool room = (d->foot - rx) * d->dir <= 0;  // seen before the floor
+    if (room ? in > 14 : rx < d->x0 || rx > d->x1 || rz < z0 || (rz > d->z1 && in > 0)) cell[(i / size * kAtlasW + i % size) * 4 + 3] = 0;
+  }
+}
+
+// Someone in the door of a side wall would only show an edge between it and its slope. How
+// much nearer to the eye he is seen, less and less as he goes in.
+static float InSideWall(float x, float z) {
+  int tx = (int)x >> 3, tz = (int)z >> 3;
+  for (int i = 0; i < 12; i++) {
+    int dir = i & 1 ? -1 : 1, door = tx + dir * (i >> 1);  // the tile next to the floor
+    if (CellAt(door, tz) != kCellWall || (g_attr[tz][door] & 0xf0) != 0x80 || CellAt(door + dir, tz) != kCellFloor) continue;
+    float in = dir > 0 ? door * 8 + 8 - x : x - door * 8;
+    return in < -12 ? 0 : 36 * fminf(fmaxf((24 - in) / 10, 0), 1);
+  }
+  return 0;
+}
+
 // The floor below someone, also within a wall: a way through a side wall is as high as
 // the floor that it leads to.
 static float FloorBelow(float x, float z) {
@@ -2359,37 +3294,39 @@ static float FloorBelow(float x, float z) {
   return GroundAt(x, z);
 }
 
-// The railings around the sunken floors are drawn from above, and nobody is ever
-// over them.
-// Takes from a piece of a figure what a railing next to him or before him hides.
-// (x, h, z) is the upper left corner of the piece, |foot| the line he stands on.
-static void HideByRailing(uint8 *cell, int size, float x, float h, float z, float stretch, float foot) {
-  int tx = (int)x >> 3, tz = (int)foot >> 3, near = -1;
-  for (int i = 0; i < 9 * 7 && near < 0; i++)
-    if (IsRailing(tx + i % 9 - 3, tz + i / 9 - 5)) near = i;
-  if (near < 0) return;
-  int nx = tx + near % 9 - 3, nz = tz + near / 9 - 5;
-  float top = fmaxf(fmaxf(g_ground[nz][nx], g_ground[nz][nx + 1]), fmaxf(g_ground[nz + 1][nx], g_ground[nz + 1][nx + 1])), eye[3];
-  if (IsUpper(nx, nz)) top = kLedge;
-  CameraEye(eye);
-  for (int i = 0; i < size * size; i++) {
-    uint8 *px = &cell[(i / size * kAtlasW + i % size) * 4];
-    if (!px[3]) continue;
-    // the spot of the floor behind this pixel
-    float t = (eye[1] - top) / (eye[1] - h + (i / size + 0.5f) * stretch);
-    int rx = (int)floorf(eye[0] + (x + i % size + 0.5f - eye[0]) * t) >> 3, rz = (int)floorf(eye[2] + (z - eye[2]) * t) >> 3;
-    if (!IsRailing(rx, rz)) continue;
-    while (IsRailing(rx, rz + 1)) rz++;
-    if (rz * 8 + 8 > foot) px[3] = 0;  // one that ends before that is behind him
-  }
+static bool IsOnLower(int who) {
+  int k = who - kOwner_Sprite, a = who - kOwner_Ancilla;
+  return who == kOwner_Link || who == kOwner_Follower ? link_is_on_lower_level == 1 :
+         k >= 0 && k < 16 ? sprite_floor[k] == 1 : a >= 0 && a < 10 ? ancilla_floor[a] == 1 : false;
 }
 
 // Whether someone who is at this place walks below the floor that is seen there.
 static bool IsBelow(int who, int x, int z) {
-  int k = who - kOwner_Sprite, a = who - kOwner_Ancilla, tx = x >> 3, tz = z >> 3;
-  bool lower = who == kOwner_Link || who == kOwner_Follower ? link_is_on_lower_level == 1 :
-               k >= 0 && k < 16 ? sprite_floor[k] == 1 : a >= 0 && a < 10 ? ancilla_floor[a] == 1 : false;
-  return lower && IsUpper(tx, tz) && IsHollow(tx, tz);
+  return IsOnLower(who) && IsUpper(x >> 3, z >> 3) && IsHollow(x >> 3, z >> 3);
+}
+
+// He is taller than a bridge is high. For what hides him, as much of him as is below it
+// lies almost on the floor, so it covers all of that.
+static bool IsPartBelow(int who, int x0, int x1, int z) {
+  for (int x = x0; x < x1 + 7; x += 8)
+    if (IsBelow(who, IntMin(x, x1 - 1), z)) return true;
+  return false;
+}
+
+static void LeanBack(Vtx *v, float base) {
+  enum { kLean = 5 };  // how far for each two of height
+  float eye[3], h = v->y - base;
+  CameraEye(eye);
+  if (h > 0) v->back = -(eye[2] - v->z) * h * kLean / ((eye[2] - v->z) * 2 + (eye[1] - v->y) * kLean);
+}
+
+// These are never hidden by a railing.
+static int g_over[130][2], g_num_over;
+
+static void NeverBehind(int first) {
+  if (g_nvtx == first) return;
+  if (g_num_over && g_over[g_num_over - 1][1] == first) g_over[g_num_over - 1][1] = g_nvtx;
+  else if (g_num_over < countof(g_over)) g_over[g_num_over][0] = first, g_over[g_num_over++][1] = g_nvtx;
 }
 
 static bool IsWallAt(float x, float h, float z);  // see room3d_world.inc
@@ -2421,6 +3358,12 @@ static bool IsWorm(int who) {
   return !g_world && k >= 0 && k < 16 && (sprite_type[k] == 0x09 || sprite_type[k] == 0x18);
 }
 
+// Goods stand above their price, which would hold them up in the air.
+static bool IsForSale(int who) {
+  int k = who - kOwner_Sprite;
+  return k >= 0 && k < 16 && ((sprite_type[k] == 0xbb && sprite_subtype2[k] >= 7) || (sprite_type[k] == 0xe9 && sprite_subtype2[k] >= 2));
+}
+
 // The king with the mask is as deep as he is tall: he stands on his claws, whatever his head
 // and his tail do. The bits of the mask fly before him.
 static bool IsKing(int who, bool mask) {
@@ -2430,6 +3373,28 @@ static bool IsKing(int who, bool mask) {
 
 // Their pieces come in order: two eyes, the head, and the rest of them, each either one
 // piece or four that form a square.
+// The heads of Trinexx at his sides come out of holes in the shell, which is a layer in front.
+static bool IsTrinexxHead(int who) {
+  return dungeon_room_index == 0xa4 && who >= kOwner_Sprite && who < kOwner_Sprite + 16 &&
+         (sprite_type[who - kOwner_Sprite] == 0xcc || sprite_type[who - kOwner_Sprite] == 0xcd);
+}
+
+// How much someone is lit up by the light of a window in the ceiling that falls on this place.
+static float SheetLight(float x, float z) {
+  enum { kSide = 10 };
+  float sum = 0;
+  if (!g_num_sheets || cur_palace_index_x2 != 22) return 0;  // elsewhere that is water, ice or slime
+  for (int i = 0; i < 25; i++) {  // it gets brighter little by little
+    int tx = (int)(x + (i % 5 - 2) * kSide * 0.5f) >> 3, tz = (int)(z + (i / 5 - 2) * kSide * 0.5f) >> 3;
+    if (tx >= 0 && tz >= 0 && tx < g_tw && tz < g_th && g_film[tz][tx]) sum += 1 / 25.0f;
+  }
+  return sum;
+}
+
+static bool IsBombos(int who) {
+  return !g_world && who >= kOwner_Ancilla && g_oam_owners.at[who].type == 0x19;
+}
+
 static void JoinSegments(const Piece *pc, int *parent) {
   for (int who = kOwner_Sprite; who < kOwner_Sprite + 16; who++) {
     int at[128], n = 0;
@@ -2448,6 +3413,450 @@ static void JoinSegments(const Piece *pc, int *parent) {
   }
 }
 
+// |b|: tile, colors and mirroring, as in the memory of the ppu.
+static void DrawOamPiece(uint8 *cell, int b, int size, const uint8 (*pal)[3]) {
+  Ppu *ppu = g_zenv.ppu;
+  int adr = (b & 0x100) ? ppu->objTileAdr2 : ppu->objTileAdr1;
+  for (int t = 0; t < (size == 16 ? 4 : 1); t++) {
+    int cx = t & 1, cy = t >> 1;
+    int scx = (b & 0x4000) && size == 16 ? 1 - cx : cx, scy = (b & 0x8000) && size == 16 ? 1 - cy : cy;
+    int tile = ((((b & 0xff) >> 4) + scy) << 4 & 0xf0) | (((b & 0xf) + scx) & 0xf);
+    DrawTile4bpp(cell + (cy * 8 * kAtlasW + cx * 8) * 4, kAtlasW * 4,
+                 &ppu->vram[(adr + tile * 16) & 0x7fff], b & 0x4000, b & 0x8000,
+                 pal + 128 + (b >> 9 & 7) * 16);
+  }
+}
+
+// ---------------------------------------------------------------- who dies
+// Smoke bursts out, a skull made of little cubes rises from it, and falls apart in a
+// faint flash of light. The game only draws a cloud, which is left out then.
+
+enum { kSkullW = 11, kSkullH = 12, kSkullD = 10, kSkullUp = 16, kSkullBreaks = 52, kDeathEnds = 84, kMaxDeaths = 8 };
+// |clock| runs as the cloud of the game does, from 0 to 32: eight pictures of four steps. |age| is how far
+// the one here has got.
+typedef struct Death { int slot; float age, x, h, z, base, size; uint32 seed; float clock; int time; } Death;
+static Death g_deaths[kMaxDeaths];
+static int g_num_deaths, g_num_flash;
+static uint16 g_death_mask;  // slots whose cloud is replaced
+static struct { float x, h, z, base, size; uint32 tick; } g_stood[16];  // where the sprites were seen last
+static uint8 g_skull[kSkullH][kSkullD][kSkullW];  // 0: nothing, else a color
+
+static uint32 Hash(uint32 v) {
+  v = (v ^ v >> 15) * 2246822519u;
+  v = (v ^ v >> 13) * 3266489917u;
+  return v ^ v >> 16;
+}
+
+static float Rand01(uint32 v) { return (Hash(v) & 0xffff) / 65536.0f; }
+
+static void CarveSkull(void) {
+  static const char kFace[kSkullH][kSkullW + 1] = {
+    "...#####...",
+    ".#########.",
+    "###########",
+    "###########",
+    "###########",
+    "#ooo###ooo#",
+    "#ooo###ooo#",
+    "#ooo#o#ooo#",
+    ".####o####.",
+    "..#######..",
+    "..#-#-#-#..",
+    "..#######..",
+  };
+  for (int y = 0; y < kSkullH; y++)
+    for (int x = 0; x < kSkullW; x++) {
+      if (kFace[y][x] == '.') continue;
+      int front = -1;
+      for (int z = 0; z < kSkullD; z++) {
+        float dx = (x - 5) / 5.7f, dy = (y - 4.6f) / 5.0f, dz = (z - 4.6f) / 5.1f;
+        bool in = y < 8 ? dx * dx + dy * dy + dz * dz < 1.12f : z >= 1 && z < 7 - (y > 9) && (z > 1 || abs(x - 5) < 3);
+        if (!in) continue;
+        if (front < 0) front = z;
+        int deep = z - front;
+        g_skull[y][z][x] = kFace[y][x] == 'o' ? (deep < 2 ? 0 : deep == 2 ? 3 : 1) : kFace[y][x] == '-' && !deep ? 2 : y == 9 ? 2 : 1;
+      }
+    }
+}
+
+static bool IsEnemyDeath(int k) {
+  int type = sprite_type[k];
+  if (sprite_state[k] == 2) return !(type == 0x0d && sprite_head_dir[k]);
+  if (sprite_state[k] != 6 || sprite_flags3[k] & 0x80) return false;
+  // things that break, arrows, bombs, and bosses with an end of their own
+  static const uint8 kNot[] = { 0xec, 0xe8, 0x0b, 0x1b, 0x40, 0x53, 0x54, 0x92 };
+  for (int i = 0; i < countof(kNot); i++)
+    if (type == kNot[i]) return false;
+  if (type == 0x4a && sprite_C[k] >= 2) return false;
+  // these also dig themselves in
+  return !((type == 0x17 || type == 0x3e || type == 0x4d) && sprite_health[k] && sprite_health[k] < 0x80);
+}
+
+// In the game the skull is there from the fifth picture on, and is apart at the seventh.
+static float DeathAge(float clock) {
+  static const float kAt[6][2] = { {0, 0}, {15, kSkullUp - 4}, {17, kSkullUp + 4}, {24, kSkullBreaks}, {32, kDeathEnds}, {99, kDeathEnds} };
+  int i = 1;
+  while (i < 5 && clock >= kAt[i][0]) i++;
+  return kAt[i - 1][1] + (kAt[i][1] - kAt[i - 1][1]) * (clock - kAt[i - 1][0]) / (kAt[i][0] - kAt[i - 1][0]);
+}
+
+static void UpdateDeaths(bool restart) {
+  static uint8 was[16], left[16];
+  static bool ran;
+  bool runs = (main_module_index == 7 || main_module_index == 9) && submodule_index == 0;
+  if (restart || !g_effects || HasFallen() || g_maiden) g_num_deaths = 0, g_death_mask = 0, ran = false;
+  for (int i = g_num_deaths - 1; i >= 0 && runs; i--) {
+    Death *d = &g_deaths[i];
+    d->clock += 0.75f, d->time++;  // the game stays on every fourth step
+    if (d->slot >= 0 && sprite_state[d->slot] == 6 && g_death_mask >> d->slot & 1) {
+      float now = 31 - sprite_delay_main[d->slot];
+      d->clock = fminf(fmaxf(d->clock, now), now + 1);
+    }
+    d->age = DeathAge(d->clock);
+    if (d->clock >= 32) *d = g_deaths[--g_num_deaths];
+  }
+  for (int k = 0; k < 16; k++) {
+    int now = sprite_state[k];
+    if (now != 6 && now != 2) g_death_mask &= ~(1 << k);
+    bool begins = (now == 6 || now == 2) && was[k] != now && IsEnemyDeath(k);
+    begins |= was[k] == 7 && left[k] <= 2 && (now == 0 || now == 9);  // burnt
+    if (ran && runs && begins && g_effects && g_num_deaths < kMaxDeaths && g_stood[k].tick == g_ticks) {
+      g_deaths[g_num_deaths++] = (Death){ now == 6 || now == 2 ? k : -1, 0, g_stood[k].x, g_stood[k].h, g_stood[k].z,
+                                          g_stood[k].base, g_stood[k].size, Hash(g_ticks * 16 + k), now == 6 ? 31 - IntMin(sprite_delay_main[k], 31) : 0, 0 };
+      if (now == 6 || now == 2) g_death_mask |= 1 << k;
+    }
+    was[k] = now, left[k] = sprite_delay_main[k];
+  }
+  ran = runs && g_effects && !HasFallen() && !g_maiden;
+  // a blow still pushes him while he falls
+  for (int i = 0; i < g_num_deaths; i++) {
+    Death *d = &g_deaths[i];
+    if (d->slot < 0 || d->age > kSkullUp || !(g_death_mask >> d->slot & 1) || g_stood[d->slot].tick != g_ticks) continue;
+    d->x = g_stood[d->slot].x, d->h = g_stood[d->slot].h, d->z = g_stood[d->slot].z, d->base = g_stood[d->slot].base;
+  }
+  // the light when it breaks
+  g_num_flash = 0;
+  for (int i = 0; i < g_num_deaths && g_num_spots + g_num_flash < kMaxSpots; i++) {
+    const Death *d = &g_deaths[i];
+    float t = d->age - kSkullBreaks;
+    if (t < 0 || t > 20) continue;
+    float power = (t < 3 ? (t + 1) / 3.0f : (20 - t) / 17.0f * ((20 - t) / 17.0f)) * (enhanced_features0 & kFeatures0_DimFlashes ? 0.2f : 0.42f);
+    float *p = g_spot[g_num_spots + g_num_flash], *c = g_spot_color[g_num_spots + g_num_flash++];
+    p[0] = d->x, p[1] = d->base + 24 * d->size, p[2] = d->z + 14, p[3] = power;
+    c[0] = 1.0f, c[1] = 0.86f, c[2] = 0.66f;
+  }
+}
+
+static bool IsDeathCloud(int who, int b, int size) {
+  int k = who - kOwner_Sprite, t = b & 0x1ff;
+  if (k < 0 || k >= 16 || !(g_death_mask >> k & 1)) return false;
+  if (size == 16) return sprite_state[k] == 2 && t == 0x8a;
+  return t == 0x9b || t == 0xb3 || (sprite_state[k] == 6 && (t == 0xb9 || t == 0xb4 || t == 0xb5 || t == 0xa8 || t == 0xb8 || t == 0xa9));
+}
+
+static float SkullHeight(const Death *d) {
+  float t = fminf(fmaxf((d->age - kSkullUp + 4) / 16.0f, 0), 1);
+  t = 1 - (1 - t) * (1 - t) * (1 - t);
+  return fmaxf(d->h + (d->base + 27 * d->size - d->h) * t + sinf(d->age * 0.16f) * 0.8f, d->base + 8 * d->size);
+}
+
+static void DeathShadows(void) {
+  for (int i = 0; i < g_num_deaths; i++) {
+    const Death *d = &g_deaths[i];
+    float p = fminf((d->age - kSkullUp) / 10.0f, 1) * fminf((kDeathEnds - 14 - d->age) / 14.0f, 1), w = 7 * d->size;
+    if (p > 0) FlatQuad(d->x - w, d->x + w, d->z - w * 0.55f, d->z + w * 0.55f, d->base + (g_world ? 1.0f : 0.4f), -1, 1, -1, 1, 0.34f * p);
+  }
+}
+
+// Part of the figures: they are lit, stand before and behind things and cast shadows.
+static void EmitSkulls(void) {
+  static const uint8 kColors[4][3] = { {0, 0, 0}, {244, 234, 206}, {172, 148, 118}, {44, 28, 48} };
+  static const float kN[6][3] = { {0, 0, 1}, {0, 0, -1}, {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0} };
+  if (!g_num_deaths) return;
+  if (!g_skull[4][5][5]) CarveSkull();
+  for (int i = 0; i < 256; i++) {
+    uint8 *p = g_atlas_px + ((kAtlasH - 16 + i / 16) * kAtlasW + kAtlasW - 16 + i % 16) * 4;
+    const uint8 *c = kColors[i % 16 / 4];
+    p[0] = c[0] * g_glow_level, p[1] = c[1] * g_glow_level, p[2] = c[2] * g_glow_level, p[3] = 255;
+  }
+  for (int n = 0; n < g_num_deaths; n++) {
+    const Death *d = &g_deaths[n];
+    float broken = d->age - kSkullBreaks;
+    if (d->age < kSkullUp - 4 || broken > 26 || g_nvtx > kMaxVerts - 24000) continue;
+    float grow = fminf((d->age - kSkullUp + 5) / 9.0f, 1), unit = 0.98f * fminf(d->size, 1) * grow;  // as large as the one in the cloud of the game
+    if (broken > -5 && broken < 0) unit *= 1 + 0.02f * (broken + 5);  // it swells before it goes
+    // it turns to look out of the picture
+    float turn = 1 - fminf((d->age - kSkullUp + 4) / 22.0f, 1);
+    float yaw = (d->seed & 1 ? 1 : -1) * 1.1f * turn * turn + 0.16f * sinf(d->age * 0.13f), tilt = 0.50f;
+    float cy = cosf(yaw), sy = sinf(yaw), ct = cosf(tilt), st = sinf(tilt), h = SkullHeight(d);
+    float jaw = broken < 0 && d->age > 32 ? sinf((d->age - 32) * 3.1416f / (kSkullBreaks - 32)) * 1.3f : 0;
+    float t = fmaxf(broken, 0), shrink = broken > 0 ? 1.75f * (1 - fminf(t / 27, 1)) : 1;
+    // each side of a cube: where it points to, if it is seen at all, and its light
+    float axis[6][3], light[6];
+    bool seen[6];
+    for (int f = 0; f < 6; f++) {
+      float x = kN[f][0] * cy + kN[f][2] * sy, z = -kN[f][0] * sy + kN[f][2] * cy, y = kN[f][1];
+      axis[f][0] = x, axis[f][1] = y * ct + z * st, axis[f][2] = z * ct - y * st;
+      seen[f] = axis[f][1] * sinf(kPitch) + axis[f][2] * cosf(kPitch) > 0.02f;
+      light[f] = 0.60f + 0.50f * fmaxf(axis[f][0] * -0.40f + axis[f][1] * 0.68f + axis[f][2] * 0.61f, 0);
+    }
+    for (int y = 0; y < kSkullH; y++)
+      for (int z = 0; z < kSkullD; z++)
+        for (int x = 0; x < kSkullW; x++) {
+          int c = g_skull[y][z][x];
+          if (!c) continue;
+          uint32 id = y * 256 + z * 16 + x;
+          if (broken > 0 && (x + y * 2 + z * 3) & 3) continue;  // a few larger ones
+          float at[3] = { x - 5, 5.5f - y - (y >= 10 ? jaw : 0), 4.5f - z };
+          float p[3];
+          for (int j = 0; j < 3; j++) p[j] = (axis[2][j] * at[0] + axis[4][j] * at[1] + axis[0][j] * at[2]) * unit;
+          p[1] += h;
+          if (broken > 0) {
+            float v = 0.45f + 0.9f * Rand01(d->seed + id), len = sqrtf(at[0] * at[0] + at[1] * at[1] + at[2] * at[2]) + 0.5f;
+            float way = 13 * v * (1 - expf(-t * 0.16f)) * d->size / len;
+            p[0] += (axis[2][0] * at[0] + axis[4][0] * at[1] + axis[0][0] * at[2]) * way;
+            p[2] += (axis[2][2] * at[0] + axis[4][2] * at[1] + axis[0][2] * at[2]) * way;
+            p[1] += (axis[2][1] * at[0] + axis[4][1] * at[1] + axis[0][1] * at[2]) * way + 0.55f * v * t - 0.052f * t * t;
+            p[1] = fmaxf(p[1], d->base + 1);
+          }
+          p[0] += d->x, p[2] += d->z + 1;
+          float e = unit * shrink * 0.5f, u = kAtlasW - 16 + c * 4 + 2, w = kAtlasH - 8;
+          for (int f = 0; f < 6; f++) {
+            static const int8 kStep[6][3] = { {0, 0, -1}, {0, 0, 1}, {1, 0, 0}, {-1, 0, 0}, {0, -1, 0}, {0, 1, 0} };
+            int nx = x + kStep[f][0], ny = y + kStep[f][1], nz = z + kStep[f][2];
+            bool open = nx < 0 || ny < 0 || nz < 0 || nx >= kSkullW || ny >= kSkullH || nz >= kSkullD || !g_skull[ny][nz][nx];
+            if (!seen[f] || (!open && broken <= 0 && !(jaw > 0 && (y == 9 || y == 10)))) continue;
+            const float *a = axis[f], *b = axis[f < 4 ? 4 : 2], *q = axis[f < 2 ? 2 : 0];
+            float v[4][3];
+            for (int j = 0; j < 3; j++) {
+              v[0][j] = p[j] + (a[j] + b[j] - q[j]) * e, v[1][j] = p[j] + (a[j] + b[j] + q[j]) * e;
+              v[2][j] = p[j] + (a[j] - b[j] + q[j]) * e, v[3][j] = p[j] + (a[j] - b[j] - q[j]) * e;
+            }
+            float s = light[f] * (broken >= 0 ? 0.68f : 1);
+            Quad(v, (float[4][2]){ {u, w}, {u, w}, {u, w}, {u, w} }, (float[4]){ s, s, s, s });
+          }
+        }
+  }
+}
+
+// Round puffs, those at the back first.
+static void BuildDeaths(void) {
+  enum { kPuffs = 11, kLast = 7 };
+  for (int n = 0; n < g_num_deaths; n++) {
+    const Death *d = &g_deaths[n];
+    struct { float x, h, z, r, life; int seed; } puff[kPuffs + kLast], swap;
+    int num = 0;
+    for (int i = 0; i < kPuffs + kLast; i++) {
+      bool last = i >= kPuffs;
+      uint32 id = d->seed + i * 97;
+      float t = last ? d->age - kSkullBreaks : d->time - i * 0.6f, end = last ? 24 : 28 + 6 * Rand01(id + 1);
+      if (t < 0 || t >= end) continue;
+      float a = i * 2.39996f + (d->seed & 63) * 0.1f, out = 1 - expf(-t * 0.14f), p = t / end;
+      float far = (last ? 11 : i ? 9 + 7 * Rand01(id + 2) : 0) * d->size * out;
+      float r = (last ? 3.5f : 5.0f + 3.0f * Rand01(id + 3)) * d->size * (0.45f + 0.75f * fminf(t / 9, 1) - 0.15f * p);
+      float h = (last ? SkullHeight(d) + sinf(a * 1.7f) * 4 : d->h + 2 + 3 * Rand01(id + 4)) + t * (0.10f + 0.16f * Rand01(id + 5));
+      puff[num].x = d->x + cosf(a) * far, puff[num].z = d->z + 3 + sinf(a) * far * 0.8f;
+      puff[num].h = fmaxf(h, d->base + r + 0.5f), puff[num].r = r;
+      puff[num].life = fminf(fmaxf(1 - fmaxf(p - 0.35f, 0) / 0.65f, 0.01f), 0.99f) * (last ? 0.85f : 1), puff[num++].seed = id % 199;
+    }
+    for (int i = 1; i < num; i++)
+      for (int j = i; j > 0 && puff[j].z < puff[j - 1].z; j--) swap = puff[j], puff[j] = puff[j - 1], puff[j - 1] = swap;
+    float up = 1.0f / cosf(kPitch);
+    for (int i = 0; i < num; i++) {
+      float r = puff[i].r * 1.3f, code = -3000 - puff[i].seed * 2 - puff[i].life;
+      FrontQuad(puff[i].x - r, puff[i].x + r, puff[i].z, puff[i].h - r * up, puff[i].h + r * up, -1.3f, 1.3f, -1.3f, 1.3f, code, code);
+    }
+    float t = d->age - kSkullBreaks;
+    if (t >= 0 && t < 16) {
+      float r = (18 + t) * d->size, power = (t < 2 ? 0.6f : (16 - t) / 14.0f) * (enhanced_features0 & kFeatures0_DimFlashes ? 0.09f : 0.20f);
+      int first = g_nvtx;
+      FrontQuad(d->x - r, d->x + r, d->z + 4, SkullHeight(d) - r * up, SkullHeight(d) + r * up, -1, 1, -1, 1, -4000 - power, -4000 - power);
+      for (int i = first; i < g_nvtx; i++) BringNearer(&g_vtx[i], 26);  // or the floor cuts it off
+    }
+  }
+}
+
+// ---------------------------------------------------------------- lights that move
+// The fire that enemies throw, and fairies.
+
+// Which numbers of a sprite or a weapon tell that it shines was learned from the
+// HD-2D remaster by promptnpray (MIT license).
+
+enum { kShine_Fire, kShine_Fairy, kShine_Magic, kShine_Red, kShine_Ice, kShine_Blast, kShine_Bolt };
+enum { kShineWeapon = 16, kShineTrail = 26, kNumShines = 32 };
+static const float kShineColor[7][3] = {
+  {1.0f, 0.52f, 0.20f}, {0.92f, 0.80f, 1.0f}, {0.42f, 0.56f, 1.0f}, {1.0f, 0.30f, 0.22f}, {0.36f, 0.66f, 1.0f}, {1.0f, 0.72f, 0.40f}, {0.62f, 0.78f, 1.0f},
+};
+typedef struct Shine { int kind; float power, radius; } Shine;  // no power: it is dark
+static struct { float x, h, z, level; Shine as; bool here; } g_shine[kNumShines];
+
+static Shine ShineOfSprite(int k) {
+  static const Shine kNone;
+  int type = sprite_type[k];
+  if (sprite_state[k] == 7) return (Shine){ kShine_Fire, 1.3f, 24 };  // he burns
+  if (sprite_state[k] == 11 && sprite_unk5[k]) return (Shine){ kShine_Ice, 0.45f, 17 };  // frozen
+  if (sprite_state[k] != 9 && sprite_state[k] != 10) return kNone;
+  switch (type) {
+  case 0x55: return sprite_E[k] ? (Shine){ kShine_Fire, 0.95f, 17 } : kNone;
+  case 0xa5: case 0xa6: return sprite_B[k] ? (Shine){ kShine_Fire, 0.95f, 17 } : kNone;
+  case 0x7e: case 0x7f: return (Shine){ kShine_Fire, 1.0f, 26 };
+  case 0x70: case 0x80: case 0x87: return (Shine){ kShine_Fire, 0.85f, 17 };
+  case 0xc9: return sprite_anim_clock[k] >= 3 ? (Shine){ kShine_Fire, 0.8f, 17 } : kNone;  // the bats of fire around Ganon
+  case 0x61: return sprite_C[k] == 1 ? (Shine){ kShine_Red, 0.9f, 15 } : kNone;
+  case 0x95: case 0x96: case 0x97: case 0x98: return sprite_A[k] ? (Shine){ kShine_Red, 0.9f, 15 } : kNone;
+  case 0xce: return sprite_A[k] & 0x80 ? (Shine){ kShine_Red, 0.9f, 15 } : kNone;
+  case 0x89: return (Shine){ kShine_Red, 0.8f, 18 };
+  case 0x9b: return sprite_C[k] ? (Shine){ kShine_Magic, 0.7f, 17 } : kNone;
+  case 0x5b: case 0x5c: case 0x15: case 0x82: case 0x77: return (Shine){ kShine_Magic, 0.55f, 15 };
+  case 0x7b: return (Shine){ kShine_Magic, 0.6f, 15 };
+  case 0xbf: return (Shine){ kShine_Bolt, 1.0f, 22 };
+  case 0x4a: return sprite_C[k] == 2 ? (Shine){ kShine_Blast, 1.8f * fminf(sprite_delay_aux1[k] / 20.0f, 1), 0 } : kNone;  // a bomb thrown by an enemy
+  case 0xe3: return (Shine){ kShine_Fairy, 0.95f, 24 };
+  case 0xc8: return sprite_head_dir[k] ? kNone : (Shine){ kShine_Fairy, 1.2f, 38 };
+  case 0x72: return sprite_B[k] && !sprite_A[k] ? (Shine){ kShine_Fairy, 1.2f, 38 } : kNone;
+  }
+  return kNone;
+}
+
+static Shine ShineOfWeapon(int k) {
+  static const Shine kNone;
+  static const uint8 kBlast[11] = { 0, 70, 100, 100, 95, 85, 72, 58, 44, 28, 12 };  // how strong a bomb shines, step by step
+  int step = ancilla_item_to_link[k];
+  switch (ancilla_type[k]) {
+  case 0x01: return (Shine){ kShine_Red, 0.6f, 14 };
+  case 0x02: return (Shine){ kShine_Fire, 1.15f, 20 };
+  case 0x0b: return (Shine){ kShine_Ice, 0.9f, 18 };
+  case 0x11: return (Shine){ kShine_Ice, 0.7f, 16 };
+  case 0x0c: return (Shine){ kShine_Magic, 0.7f, 16 };
+  case 0x2c: return (Shine){ kShine_Red, 0.5f, 0 };  // the block of Somaria
+  case 0x07: return step >= 1 && step <= 10 ? (Shine){ kShine_Blast, kBlast[step] * 0.018f, 0 } : kNone;
+  case 0x3a: return step >= 1 && step <= 10 ? (Shine){ kShine_Blast, kBlast[step] * 0.022f, 0 } : kNone;
+  }
+  return kNone;
+}
+
+// The flames that enemies leave on the floor. They have no pieces of their own to look for.
+static void FindTrails(void) {
+  int n = kShineTrail;
+  for (int k = 0; k < 30 && n < kNumShines; k++) {
+    int t = garnish_type[k];
+    bool ray = (t == 4 || t == 0x0f || t == 2) && k % 5 == 0;  // each ray leaves many of them
+    if (t != 1 && t != 9 && t != 0x0c && t != 0x0e && t != 0x10 && t != 0x11 && !ray) continue;
+    float x = (int16)((garnish_x_lo[k] | garnish_x_hi[k] << 8) - link_x_coord) + LinkX() + 8;
+    float y = (int16)((garnish_y_lo[k] | garnish_y_hi[k] << 8) - link_y_coord) + LinkZ() - 4;
+    if (fabsf(x - LinkX()) > 260 || fabsf(y - LinkZ()) > 260) continue;
+    bool big = t == 0x0c || t == 0x0e;
+    g_shine[n].as = (Shine){ t == 9 ? kShine_Bolt : t == 0x0c ? kShine_Ice : ray ? kShine_Red : kShine_Fire, big ? 0.8f : 0.45f, big ? 18 : 12 };
+    g_shine[n].x = x, g_shine[n].z = g_world ? WorldFootZ(x, y, 0) + 3 : y + 3;
+    g_shine[n].h = (g_world ? StandHeight(x, y) * kHeightScale : GroundAt(x, y)) + 8, g_shine[n++].here = true;
+  }
+}
+
+#include "room3d_magic.inc"
+
+// Lava is drawn with the tiles of the water, in red.
+static bool IsLava(int tx, int tz) {
+  const Ppu *ppu = g_zenv.ppu;
+  if (!IsPool(tx, tz)) return false;
+  uint16 e = dung_bg1[(tz + g_org_z) * kTiles + tx + g_org_x];
+  const uint16 *src = &ppu->vram[(ppu->bgLayer[0].tileAdr + (e & 0x3ff) * 16) & 0x7fff];
+  int r = 0, b = 0;
+  for (int i = 0; i < 8; i++) {
+    int c = (src[0] >> i & 1) | (src[0] >> (i + 8) & 1) << 1 | (src[8] >> i & 1) << 2 | (src[8] >> (i + 8) & 1) << 3;
+    int rgb = ppu->cgram[(e >> 10 & 7) * 16 + c];
+    r += rgb & 31, b += rgb >> 10 & 31;
+  }
+  return r > 8 * 12 && r > b * 2;
+}
+
+// It lights up what is around it: one light for every part of the room that has enough
+// of it. Only those nearest to Link are lit, and each goes out before another takes its place.
+static void UpdateLava(void) {
+  enum { kPart = 9, kParts = kTiles / kPart + 1, kLights = 6 };
+  struct { float x, z, much, far; } at[kParts * kParts], near[kLights + 1];
+  int n = 0, num = 0;
+  if (g_world || HasFallen() || g_maiden) return;
+  for (int pz = 0; pz < g_th; pz += kPart) {
+    for (int px = 0; px < g_tw; px += kPart) {
+      int count = 0, sx = 0, sz = 0;
+      for (int z = pz; z < IntMin(pz + kPart, g_th); z++)
+        for (int x = px; x < IntMin(px + kPart, g_tw); x++)
+          if (IsLava(x, z) && g_attr[z][x] == 0x20) count++, sx += x, sz += z;
+      if (count < 6) continue;
+      at[n].x = sx * 8.0f / count + 4, at[n].z = sz * 8.0f / count + 4, at[n].much = fminf(count / 30.0f, 1);
+      at[n].far = hypotf(at[n].x - LinkX() - 8, at[n].z - LinkZ() - 12), n++;
+    }
+  }
+  for (int i = 0; i < n; i++) {
+    int k = num;
+    while (k > 0 && near[k - 1].far > at[i].far) k--;
+    if (k > kLights) continue;
+    num = IntMin(num + 1, kLights + 1);
+    for (int j = num - 1; j > k; j--) near[j] = near[j - 1];
+    memcpy(&near[k], &at[i], sizeof(near[k]));
+  }
+  float end = num > kLights ? near[kLights].far : 1e6f;
+  for (int i = 0; i < IntMin(num, kLights) && g_num_spots + g_num_flash < kMaxSpots; i++) {
+    float *p = g_spot[g_num_spots + g_num_flash], *c = g_spot_color[g_num_spots + g_num_flash++];
+    p[0] = near[i].x, p[1] = GroundAt(near[i].x, near[i].z) + 26, p[2] = near[i].z;
+    p[3] = 1.0f * near[i].much * fminf((end - near[i].far) / 40, 1) * (1 + 0.07f * sinf(g_ticks * 0.045f + near[i].x * 0.05f + near[i].z * 0.03f));
+    c[0] = 1.0f, c[1] = 0.38f, c[2] = 0.10f;
+  }
+}
+
+// Behind the torches in the list, after BuildSprites.
+static void UpdateShines(bool restart) {
+  for (int k = 0; k < kNumShines; k++) {
+    if (restart) g_shine[k].level = 0;
+    // they light up and go out quickly, but not from one picture to the next
+    g_shine[k].level = g_shine[k].here ? fminf(g_shine[k].level + 0.25f, 1) : fmaxf(g_shine[k].level - 0.125f, 0);
+    if (g_shine[k].level <= 0 || HasFallen() || g_maiden || g_num_spots + g_num_flash >= kMaxSpots) continue;
+    int kind = g_shine[k].as.kind;
+    float *p = g_spot[g_num_spots + g_num_flash], *c = g_spot_color[g_num_spots + g_num_flash++];
+    float beat = kind == kShine_Fire ? 1 + 0.12f * sinf(g_ticks * 0.55f + k * 2.1f) : 1 + 0.10f * sinf(g_ticks * 0.11f + k);
+    p[0] = g_shine[k].x, p[1] = g_shine[k].h + 3, p[2] = g_shine[k].z + 3;
+    p[3] = g_shine[k].level * beat * g_shine[k].as.power * (kind == kShine_Blast && (enhanced_features0 & kFeatures0_DimFlashes) ? 0.45f : 1);
+    for (int i = 0; i < 3; i++) c[i] = kShineColor[kind][i];
+  }
+  UpdateMagic(restart);
+  UpdateLava();
+}
+
+// The same for the magic, last of all in the list of vertices.
+static void BuildMagicShadows(void) {
+  g_glow_end = g_nvtx;
+  for (int t = 0; t < g_cast.num; t++) {
+    const float *p = g_spot[g_cast.first + t];
+    g_cast.figures[t][0] = g_nvtx;
+    for (int i = 0; i < g_num_outlines && p[3] >= 0.02f; i++) {
+      float cx = g_outline[i].cx, z = g_outline[i].z, dx = cx - p[0], dz = z - p[2], far = sqrtf(dx * dx + dz * dz);
+      if (far < 6 || far > 150 || (g_cast.own[t] && g_outline[i].link)) continue;
+      // these lights move: who is reached by one grows out of the floor, or the shadow would jump
+      float k = fminf((far - 6) / 8, 1), base = g_outline[i].base, side = dz < 0 ? -1 / far : 1 / far;
+      float h1 = base + (g_outline[i].h1 - base) * k, h0 = base + (g_outline[i].h0 - base) * k;
+      float a0 = g_outline[i].a0, a1 = g_outline[i].a1, ax = dz * side, az = -dx * side;
+      float u = g_outline[i].u, v = g_outline[i].v, s = g_outline[i].s;
+      Quad((float[4][3]){ {cx + ax * a0, h1, z + az * a0}, {cx + ax * a1, h1, z + az * a1}, {cx + ax * a1, h0, z + az * a1}, {cx + ax * a0, h0, z + az * a0} },
+           (float[4][2]){ {u, v}, {u + s, v}, {u + s, v + s}, {u, v + s} }, (float[4]){ 1, 1, 1, 1 });
+    }
+    g_cast.figures[t][1] = g_nvtx;
+  }
+}
+
+static void BuildShines(void) {
+  float up = 1.0f / cosf(kPitch);
+  for (int k = 0; k < kNumShines; k++) {
+    float r = g_shine[k].as.radius, x = g_shine[k].x, h = g_shine[k].h;
+    if (g_shine[k].level <= 0 || r <= 0 || HasFallen() || g_maiden) continue;
+    int kind = g_shine[k].as.kind, first = g_nvtx;
+    float power = kind == kShine_Fire ? 0.42f : kind == kShine_Fairy ? 0.62f + 0.10f * sinf(g_ticks * 0.11f + k) : 0.46f;
+    float code = (kind == kShine_Fire ? -20 : -5000 - 10 * kind) - power * g_shine[k].level;
+    FrontQuad(x - r, x + r, g_shine[k].z + 1, h - r * up, h + r * up, -1, 1, -1, 1, code, code);
+    for (int i = first; i < g_nvtx; i++) BringNearer(&g_vtx[i], 20);  // or the floor cuts it off
+  }
+  BuildMagic();
+}
+
 static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
   static const uint8 kSizes[8][2] = { {8,16},{8,32},{8,64},{16,32},{16,64},{32,64},{16,32},{16,32} };
   Ppu *ppu = g_zenv.ppu;
@@ -2463,6 +3872,12 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
   bool known = false;  // not right after loading a game
   for (int i = 0; i < 128; i++) known |= own->who[i] == kOwner_Link;
 
+  // what the game leaves out at the edges of its screen goes to the entries it doesn't use
+  static EdgePiece edge_pc[96];
+  uint16 edge_mask = 0, chr[128];
+  bool taken[128] = { false };
+  int num_edge = !g_world && known && !HasFallen() ? World_EdgePieces(edge_pc, countof(edge_pc), &edge_mask) : 0;
+
   g_num_end_text = 0;
   memset(g_atlas_px, 0, sizeof(g_atlas_px));
   for (int i = 0; i < 128; i++) {
@@ -2472,8 +3887,11 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     int size = kSizes[ppu->objSize][high >> 1 & 1];
     parent[i] = i;
     pc[i].size = 0;
+    if (g_death_mask && IsDeathCloud(own->who[i], b, size)) continue;
+    chr[i] = b;
     int slot = own->who[i] - kOwner_Sprite;
     if (g_world && slot >= 0 && slot < 16 && World_IsApart(slot)) continue;  // see PlaceStill
+    if (slot >= 0 && slot < 16 && edge_mask >> slot & 1) continue;
     // Unused ones are put on line 0xf0, but Link also passes it when he leaves an area.
     // His are told by the other half of him, right above or below.
     bool his = g_world && (b & 0x1ff) < 0x20 && size == 16, real = sy != 0xf0;
@@ -2490,16 +3908,9 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     if (sx >= 256 + ppu->extraLeftRight) sx -= 512;
     if (his && link_line >= 0xc0) {}
     else if (sy >= (his && link_line < 0x20 ? 0xe0 : 0xf0)) sy -= 256;
-    int adr = (b & 0x100) ? ppu->objTileAdr2 : ppu->objTileAdr1;
     uint8 *cell = g_atlas_px + ((i >> 4) * 16 * kAtlasW + (i & 15) * 16) * 4;
-    for (int t = 0; t < (size == 16 ? 4 : 1); t++) {
-      int cx = t & 1, cy = t >> 1;
-      int scx = (b & 0x4000) && size == 16 ? 1 - cx : cx, scy = (b & 0x8000) && size == 16 ? 1 - cy : cy;
-      int tile = ((((b & 0xff) >> 4) + scy) << 4 & 0xf0) | (((b & 0xf) + scx) & 0xf);
-      DrawTile4bpp(cell + (cy * 8 * kAtlasW + cx * 8) * 4, kAtlasW * 4,
-                   &ppu->vram[(adr + tile * 16) & 0x7fff], b & 0x4000, b & 0x8000,
-                   pal + 128 + (b >> 9 & 7) * 16);
-    }
+    taken[i] = true;
+    DrawOamPiece(cell, b, size, pal);
     bool any = false;
     for (int y = 0; y < size && !any; y++)
       for (int x = 0; x < size && !any; x++)
@@ -2538,14 +3949,29 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
       parent[i] = flame_group;
     }
   }
+  for (int n = 0, i = 0; n < num_edge; n++) {
+    const EdgePiece *e = &edge_pc[n];
+    int x = e->x + ox, y = e->y + oy, center = 0;
+    if (x + e->size <= 0 || x >= g_tw * 8 || y + e->size <= -16 || y >= g_th * 8 + 16) continue;
+    while (i < 128 && taken[i]) i++;
+    if (i == 128) break;
+    uint8 *cell = g_atlas_px + ((i >> 4) * 16 * kAtlasW + (i & 15) * 16) * 4;
+    taken[i] = true;
+    DrawOamPiece(cell, e->chr, e->size, pal);
+    chr[i] = e->chr;
+    pc[i] = (Piece){ x, y, e->size, 0 };
+    pc[i].who = kOwner_Sprite + e->slot;
+    pc[i].shadow = IsShadowPiece(cell, e->size, &center);
+    pc[i].ground = y + center;
+  }
   // Who has the usual shadow has no other: a dark bit of a weapon is not one.
   bool usual[kOwner_Count] = { false };
   for (int i = 0; i < 128; i++) {
-    int t = ppu->oam[i * 2 + 1] & 0x1ff;
+    int t = chr[i] & 0x1ff;
     if (pc[i].size && pc[i].shadow && (t == 0x6c || t == 0x38)) usual[pc[i].who] = true;
   }
   for (int i = 0; i < 128; i++) {
-    int t = ppu->oam[i * 2 + 1] & 0x1ff;
+    int t = chr[i] & 0x1ff;
     if (pc[i].size && pc[i].who >= kOwner_Sprite && pc[i].who < kOwner_Ancilla && usual[pc[i].who] && t != 0x6c && t != 0x38)
       pc[i].shadow = false;
   }
@@ -2557,6 +3983,9 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     bool near = mx >= lx - 4 && mx <= lx + 20 && my >= ly - 4 && my <= ly + 34;
     if (known && pc[i].who >= kOwner_Follower && pc[i].who < kOwner_Ancilla)
       near = own->at[pc[i].who].state == 10;  // in his hands
+    if (!g_world && known && pc[i].who >= kOwner_Ancilla && link_pose_for_item == 2 &&
+        (ancilla_type[pc[i].who - kOwner_Ancilla] == 0x29 || ancilla_type[pc[i].who - kOwner_Ancilla] == 0x3e))
+      near |= abs(mx - lx - 8) <= 8 && my < ly + 8 && my > ly - 90;  // he holds up the prize of the palace
     if (near || HasFallen() || links[i] || sword[i] || got[i] || (known && IsLinksEffect(pc[i].who))) {
       if (link_group < 0) link_group = i;
       else parent[FindGroup(parent, i)] = FindGroup(parent, link_group);
@@ -2578,6 +4007,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
                               FindGroup(parent, j) == FindGroup(parent, link_group))) continue;
       if (pc[i].who != pc[j].who) continue;
       int gap = IsKing(pc[i].who, false) ? 256 : pc[i].who ? 8 : 0;  // the hand is not always drawn between arm and sword
+      if (IsBombos(pc[i].who)) gap = 1;  // each blast on its own spot
       if (pc[i].x < pc[j].x + pc[j].size + gap && pc[j].x < pc[i].x + pc[i].size + gap &&
           pc[i].y <= pc[j].y + pc[j].size + gap && pc[j].y <= pc[i].y + pc[i].size + gap)
         parent[FindGroup(parent, j)] = FindGroup(parent, i);
@@ -2639,13 +4069,30 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
   float shift[128] = { 0 };  // to the side
   float limit[128];  // nothing of them is seen above this
   bool flat[128];    // a drawing on the floor
+  bool under[128] = { false };  // a bridge
+  bool coming[128] = { false };
+  SideDoor side[128];
+  bool aside[128] = { false };
+  float small[128];
+  bool gem[128] = { false };
+  int maiden = g_maiden ? MaidenSlot() : -1;
+  g_gem.at[0] = lx + 8, g_gem.at[1] = GroundAt(lx + 8, ly + 20) + 66, g_gem.at[2] = ly + 8;
   bool round[128] = { false };  // looks bent if it leans to the side like the walls do
   for (int g = 0; g < 128; g++) {
-    base[g] = 0, lying[g] = -1, line[g] = foot[g], limit[g] = 10000, flat[g] = false;
+    base[g] = 0, lying[g] = -1, line[g] = foot[g], limit[g] = 10000, flat[g] = false, small[g] = 1;
     if (foot[g] == -1000) continue;
     int type = pc[g].who >= kOwner_Sprite && pc[g].who < kOwner_Sprite + 16 ? sprite_type[pc[g].who - kOwner_Sprite] : -1;
+    gem[g] = maiden >= 0 && (type == 0xab || (pc[g].who >= kOwner_Ancilla && (link_group < 0 || g != FindGroup(parent, link_group))));
+    if (gem[g]) {  // she is in the crystal, and the sparkles around it
+      const float up = 1.0f / cosf(kPitch);
+      // the game shows it right above him, always on the same line of the screen
+      float mid = type == 0xab ? (top[g] + foot[g]) * 0.5f : 79 + oy;
+      base[g] = g_gem.at[1] + (mid - foot[g]) * up, line[g] = g_gem.at[2] + (type == 0xab ? 0 : 24);
+      if (type == 0xab) shift[g] = g_gem.at[0] - (left[g] + right[g]) * 0.5f;
+      continue;
+    }
     round[g] = !g_world && (type == 0x1e || type == 0x93 || type == 0x92 || IsWorm(pc[g].who));  // crystal switch, bumper
-    if (!g_world && type == 0x63) {  // the pit in the sand
+    if (!g_world && (type == 0x63 || type == 0xed)) {  // the pit in the sand, and the platform one rides on
       flat[g] = true, base[g] = GroundAt((left[g] + right[g]) * 0.5f, foot[g] - 4) + 0.3f;
       continue;
     }
@@ -2660,23 +4107,34 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     }
     float w = (right[g] - left[g]) * 0.5f + 1, cx = (left[g] + right[g]) * 0.5f, d = w * 0.55f;
     if (g_world) {
-      base[g] = WorldHeight(cx, foot[g] - 3) * kHeightScale;
+      base[g] = StandHeight(cx, foot[g] - 3) * kHeightScale;
       line[g] = WorldFootZ(cx, foot[g] - 3, link_group >= 0 && g == FindGroup(parent, link_group) ? IntMax(LinkAir(), link_bottom > -1000 ? ly + 24 - link_bottom : 0) : 0) + 3;
+      if (IsGate((int)cx, foot[g] - 4)) continue;  // and no shadow on top of it
       FlatQuad(cx - w, cx + w, line[g] - 3 - d, line[g] - 3 + d, base[g] + 1.0f, -1, 1, -1, 1, 0.4f);
       continue;
     }
     // Drawn entirely within a piece of furniture: a blanket, someone in bed.
     int tx = (left[g] + right[g]) / 16, tz0 = (top[g] + 5) >> 3, tz1 = (foot[g] - 5) >> 3;
     base[g] = FloorBelow((left[g] + right[g]) * 0.5f, foot[g] - 4) + PegAt((left[g] + right[g]) * 0.5f, foot[g] - 4);
-    if (IsBelow(link_group >= 0 && g == FindGroup(parent, link_group) ? kOwner_Link : pc[g].who, (int)cx, foot[g] - 4))
-      base[g] = 0, limit[g] = kLedge - 1;  // what is above covers the rest
-    if (tx >= 0 && tx < g_tw && tz0 >= 0 && tz1 >= tz0 && tz1 < g_th &&
+    bool below = IsBelow(link_group >= 0 && g == FindGroup(parent, link_group) ? kOwner_Link : pc[g].who, (int)cx, foot[g] - 4);
+    if (below)
+      base[g] = 0, limit[g] = kLedge - 1, under[g] = true;  // no shadow of what is above that
+    // something low, like a ball, comes out from under it with its front first
+    coming[g] = below && pc[g].who >= kOwner_Sprite && foot[g] - top[g] <= 18 && !IsUpper((int)cx >> 3, (foot[g] + 6) >> 3);
+    if (!round[g]) small[g] = FollowSize(link_group >= 0 && g == FindGroup(parent, link_group) ? kOwner_Link : pc[g].who, base[g]), w *= small[g], d *= small[g];
+    base[g] = WaterBelow(cx, foot[g] - 4, base[g]);
+    if (!below && tx >= 0 && tx < g_tw && tz0 >= 0 && tz1 >= tz0 && tz1 < g_th &&
         g_box_len[tz0][tx] > 2 && g_box_len[tz1][tx] && g_box_top[tz0][tx] == g_box_top[tz1][tx]) {
       base[g] = g_surface[tz0][tx];
       lying[g] = g_box_top[tz0][tx];
       continue;
     }
     if (g == flame_group) continue;
+    if (!below && FindSideDoor((int)cx, foot[g] - 4, &side[g])) {
+      aside[g] = true, base[g] = 0;
+      if (HasFallen()) aside[g] = false;  // there he has to be seen
+      if ((side[g].foot - cx) * side[g].dir > 0) continue;
+    }
     float edge, floor;
     if (FindDoorway((int)cx, foot[g] - 1, &edge, &floor)) {
       float eye[3], h, z;
@@ -2689,21 +4147,54 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
       if (HasFallen()) limit[g] = 10000;  // but there he has to be seen
       if (foot[g] < floor - 3) continue;
     }
+    if (IsBombos(pc[g].who)) continue;
     // soft round shadow; v beyond the texture tells the shader to draw it
     float cz = foot[g] - 3;
     FlatQuad(cx - w, cx + w, cz - d, cz + d, base[g] + 0.4f, -1, 1, -1, 1, 0.5f);
   }
   if (g_world) PlaceStill();
+  DeathShadows();
   g_shadow_end = g_nvtx;
   if (g_world) DrawStill(false);
+  g_num_over = 0;
+  int skulls = g_nvtx;
+  EmitSkulls();
+  NeverBehind(skulls);
 
   // Upright figures look shorter from above; undo that so they keep their shape.
   float stretch = 1.0f / cosf(kPitch);
   if (link_group >= 0) {
     int g = FindGroup(parent, link_group);
-    g_link_at[0] = lx + 8, g_link_at[1] = base[g] + 12 * stretch, g_link_at[2] = line[g];
+    g_link_at[0] = lx + 8, g_link_at[1] = base[g] + 12 * stretch * small[g], g_link_at[2] = line[g];
   }
-  g_num_blade = 0;
+  for (int i = 0; i < 128; i++) {  // for when he dies
+    int k = pc[i].who - kOwner_Sprite, g = pc[i].group;
+    if (!pc[i].size || pc[i].shadow || k < 0 || k >= 16 || g_stood[k].tick == g_ticks + 1) continue;
+    int z = own->at[pc[i].who].z >= 0xf0 ? 0 : own->at[pc[i].who].z, y = (int16)(own->at[pc[i].who].y - link_y_coord) + LinkZ();
+    g_stood[k].x = (int16)(own->at[pc[i].who].x - link_x_coord) + LinkX() + 8 + shift[g];
+    g_stood[k].h = base[g] + fmaxf((foot[g] - (y + 8 - z)) * stretch * small[g], 5);
+    g_stood[k].z = line[g], g_stood[k].base = base[g], g_stood[k].tick = g_ticks + 1;
+    g_stood[k].size = (right[g] - left[g] > 26 ? 1.25f : 1.0f) * small[g];
+  }
+  for (int k = 0; k < kNumShines; k++) g_shine[k].here = false;
+  for (int k = 0; k < kShineTrail; k++) {  // where they shine: in the middle of their pieces
+    Shine as = k < kShineWeapon ? ShineOfSprite(k) : ShineOfWeapon(k - kShineWeapon);
+    int n = 0, who = k < kShineWeapon ? kOwner_Sprite + k : kOwner_Ancilla + k - kShineWeapon;
+    float x = 0, h = 0, z = 0;
+    for (int i = 0; i < 128 && as.power > 0; i++) {
+      int g = pc[i].group;
+      if (!pc[i].size || pc[i].shadow || pc[i].who != who) continue;
+      x += pc[i].x + pc[i].size * 0.5f + shift[g], h += base[g] + (foot[g] - pc[i].y - pc[i].size * 0.5f) * stretch * small[g], z += line[g], n++;
+    }
+    if (n) g_shine[k].x = x / n, g_shine[k].h = h / n, g_shine[k].z = z / n, g_shine[k].as = as, g_shine[k].here = true;
+  }
+  FindTrails();
+  for (int i = 0; i < 128; i++) {
+    int g = pc[i].group;
+    if (pc[i].size && !pc[i].shadow && pc[i].who >= kOwner_Ancilla)
+      MagicPiece(pc[i].who - kOwner_Ancilla, pc[i].x + pc[i].size * 0.5f + shift[g], base[g] + (foot[g] - pc[i].y - pc[i].size * 0.5f) * stretch * small[g], line[g], base[g]);
+  }
+  g_num_blade = g_num_solo_at = 0;
   int blade_vtx[countof(g_blade)][2], num_blade_vtx = 0;
   double blade[6] = { 0 };  // sums over the pixels of the sword
   float sword_z = 0;
@@ -2728,10 +4219,17 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     float h1 = base[g] + (foot[g] - pc[i].y) * stretch, h0 = h1 - s * stretch;
     // lower entries are drawn over higher ones
     float z = line[g] - 2 + (128 - i) * 0.02f;
-    if (!g_world && !pc[i].flame && !sword[i]) {
-      int air = pc[i].who >= kOwner_Sprite && pc[i].who < kOwner_Ancilla ? own->at[pc[i].who].z : (uint8)link_z_coord;
-      if (air <= 8 || air >= 0xf0)
-        HideByRailing(g_atlas_px + ((i >> 4) * 16 * kAtlasW + (i & 15) * 16) * 4, pc[i].size, pc[i].x, h1, z, stretch, foot[g]);
+    if (g_world && !pc[i].flame)
+      HideByGate(g_atlas_px + ((i >> 4) * 16 * kAtlasW + (i & 15) * 16) * 4, pc[i].size, pc[i].x, pc[i].y);
+    int air = pc[i].who >= kOwner_Sprite && pc[i].who < kOwner_Ancilla ? own->at[pc[i].who].z : (uint8)link_z_coord;
+    int kind = pc[i].who >= kOwner_Ancilla ? own->at[pc[i].who].type : 0;
+    bool spark = kind == 0x04 || kind == 0x06 || kind == 0x11 || kind == 0x16 || kind == 0x1b;  // of a blow, maybe on the railing itself
+    bool over = pc[i].flame || sword[i] || gem[g] || IsTrinexxHead(pc[i].who) || spark || (air > 8 && air < 0xf0);
+    bool below = !g_world && !pc[i].flame && !gem[g] && !spark && !coming[g] && !HasFallen() &&
+                 IsPartBelow(link_group >= 0 && g == FindGroup(parent, link_group) ? kOwner_Link : pc[g].who, left[g], right[g], foot[g] - 2);
+    if (!g_world && !pc[i].flame && !sword[i] && !gem[g]) {
+      if (aside[g])
+        HideBySideDoor(g_atlas_px + ((i >> 4) * 16 * kAtlasW + (i & 15) * 16) * 4, pc[i].size, pc[i].x, h1, z, stretch, &side[g], (left[g] + right[g]) * 0.5f);
     }
     float x0 = pc[i].x + shift[g], k = 1;
     if (!pc[i].flame && h0 < base[g] - (s > 8 ? 6 : 0.5f)) {  // the big ones often end in empty rows
@@ -2743,10 +4241,16 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
       x0 = eye[0] + (x0 - eye[0]) * k, z = eye[2] + (z - eye[2]) * k;
       h0 = base[g], h1 = eye[1] + (h1 - eye[1]) * k;
     }
-    if (h0 >= limit[g]) continue;
+    if (small[g] < 1) {
+      float cx = (left[g] + right[g]) * 0.5f + shift[g];
+      x0 = cx + (x0 - cx) * small[g], k *= small[g];
+      h0 = base[g] + (h0 - base[g]) * small[g], h1 = base[g] + (h1 - base[g]) * small[g];
+    }
+    float most = under[g] ? 10000 : limit[g];
+    if (h0 >= most) continue;
     float v1 = v + s;
-    if (h1 > limit[g]) v += (h1 - limit[g]) / (h1 - h0) * s, h1 = limit[g];
-    float shade = pc[i].flame ? 1.5f : 1.0f;
+    if (h1 > most) v += (h1 - most) / (h1 - h0) * s, h1 = most;
+    float shade = pc[i].flame ? 1.5f : g_world ? 1.0f : 1 + 0.45f * SheetLight((left[g] + right[g]) * 0.5f, foot[g] - 4);
     int first = g_nvtx;
     if (sword[i] && n < 128) {
       for (int t = 0; t < (int)(s * s); t++) {
@@ -2761,7 +4265,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
         g_blade[g_num_blade].size = s * k, g_blade[g_num_blade++].cell = i;
       }
       shade += 0.8f * g_charge + 0.5f * g_charge_full;
-      if (num_blade_vtx < countof(g_blade)) blade_vtx[num_blade_vtx][0] = g_nvtx, blade_vtx[num_blade_vtx++][1] = g_nvtx + 6;
+      if (num_blade_vtx < countof(g_blade)) blade_vtx[num_blade_vtx][0] = g_nvtx;
     }
     if (round[g]) {
       float eye[3];
@@ -2774,9 +4278,33 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
 #undef AT
       if (king > z && IsKing(pc[i].who, true))
         for (int j = first; j < g_nvtx; j++) BringNearer(&g_vtx[j], (king + 1 - z) * 1.3f / cosf(kPitch));
+      if (over) NeverBehind(first);
       continue;
     }
-    FrontQuad(x0, x0 + s * k, z, h0, h1, u, u + s, v, v1, shade, shade);
+    int row = (foot[g] - 2) >> 3;
+    for (int a = 0, b; a < (int)s; a = b) {  // from one edge of a tile to the next
+      b = below ? IntMin(a + 8 - ((pc[i].x + a) & 7), (int)s) : (int)s;
+      int at = g_nvtx;
+      FrontQuad(x0 + a * k, x0 + b * k, z, h0, h1, u + a, u + b, v, v1, shade, shade);
+      for (int j = at; j < g_nvtx && below && IsUpper((pc[i].x + a) >> 3, row); j++) LeanBack(&g_vtx[j], base[g]);
+    }
+    // the bank with the opening is no obstacle for what is seen through it
+    if (aside[g] && (side[g].foot - (side[g].dir > 0 ? left[g] : right[g])) * side[g].dir > 0)
+      for (int j = first; j < g_nvtx; j++) BringNearer(&g_vtx[j], 40);
+    else if (!g_world && link_group >= 0 && g == FindGroup(parent, link_group) && !HasFallen()) {
+      float way = InSideWall((left[g] + right[g]) * 0.5f, foot[g] - 4);
+      for (int j = first; j < g_nvtx && way > 0; j++) BringNearer(&g_vtx[j], way);
+    }
+    if (HasFallen() && link_group >= 0 && g == FindGroup(parent, link_group))  // no wall, bridge or railing hides him
+      for (int j = first; j < g_nvtx; j++) g_vtx[j].back = 1000;
+    if (link_group >= 0 && g == FindGroup(parent, link_group) && g_num_solo_at < countof(g_solo_at))
+      g_solo_at[g_num_solo_at][0] = first, g_solo_at[g_num_solo_at++][1] = g_nvtx;
+    if (IsTrinexxHead(pc[i].who))
+      for (int j = first; j < g_nvtx; j++) BringNearer(&g_vtx[j], 60);
+    if (IsBombos(pc[i].who))  // the walls don't cut them
+      for (int j = first; j < g_nvtx; j++) BringNearer(&g_vtx[j], 60);
+    if (over) NeverBehind(first);
+    if (sword[i] && n < 128 && num_blade_vtx < countof(g_blade)) blade_vtx[num_blade_vtx++][1] = g_nvtx;
   }
   if (blade[0] > 3) {
     // the line through the blade, from Link outwards
@@ -2791,7 +4319,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     // nothing but walls comes before it; held up, it is behind him anyway
     g_sword_way = dh > 0.5f ? 0 : fminf(FreeWay(x, h, sword_z), FreeWay(x + dx * 8, h + dh * 8, sword_z));
     for (int i = 0; i < num_blade_vtx; i++)
-      for (int j = blade_vtx[i][0]; j < blade_vtx[i][1]; j++) BringNearer(&g_vtx[j], g_sword_way);
+      for (int j = blade_vtx[i][0]; j < blade_vtx[i][1]; j++) if (!g_vtx[j].back) BringNearer(&g_vtx[j], g_sword_way);
   }
   g_sprite_end = g_nvtx;
 
@@ -2801,7 +4329,7 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
     if (!pc[i].size || pc[i].shadow || pc[i].flame || lying[pc[i].group] >= 0 || flat[pc[i].group]) continue;
     int g = pc[i].group;
     float u = (i & 15) * 16, v = (i >> 4) * 16, s = pc[i].size;
-    float h1 = base[g] + (foot[g] - pc[i].y) * stretch, h0 = h1 - s * stretch;
+    float h1 = base[g] + (foot[g] - pc[i].y) * stretch * small[g], h0 = h1 - s * stretch * small[g];
     if (h1 > limit[g]) continue;
     float cx = (left[g] + right[g]) * 0.5f + shift[g], z = line[g] - 2 + (pc[i].x - cx) * 0.7f;
     Quad((float[4][3]){ {cx, h1, z}, {cx, h1, z + s * 0.7f}, {cx, h0, z + s * 0.7f}, {cx, h0, z} },
@@ -2809,6 +4337,41 @@ static void BuildSprites(const uint8 (*pal)[3], int flame_slot) {
   }
   if (g_world) DrawStill(true);
   g_caster_end = g_nvtx;
+
+  // A flame sees the whole outline of whoever is near it, from whatever side: for each
+  // one the cards turn around their middle until they face it.
+  g_num_outlines = 0;
+  for (int i = 0; i < 128; i++) {
+    int g = pc[i].group, a = pc[i].who - kOwner_Ancilla;
+    if (!pc[i].size || pc[i].shadow || pc[i].flame || lying[g] >= 0 || flat[g] || gem[g] || IsForSale(pc[i].who)) continue;
+    if (a >= 0 && a < 10 && MagicOf(ancilla_type[a])) continue;  // it shines itself
+    float h1 = base[g] + (foot[g] - pc[i].y) * stretch * small[g], s = pc[i].size, cx = (left[g] + right[g]) * 0.5f + shift[g];
+    if (h1 > limit[g]) continue;
+    float a0 = (pc[i].x + shift[g] - cx) * small[g];
+    g_outline[g_num_outlines].cx = cx, g_outline[g_num_outlines].z = line[g] - 2, g_outline[g_num_outlines].base = base[g];
+    g_outline[g_num_outlines].a0 = a0, g_outline[g_num_outlines].a1 = a0 + s * small[g];
+    g_outline[g_num_outlines].h1 = h1, g_outline[g_num_outlines].h0 = h1 - s * stretch * small[g];
+    g_outline[g_num_outlines].u = (i & 15) * 16, g_outline[g_num_outlines].v = (i >> 4) * 16, g_outline[g_num_outlines].s = s;
+    g_outline[g_num_outlines++].link = pc[i].who == kOwner_Link;
+  }
+  for (int t = 0; t < g_num_spots && !g_world; t++) {
+    const float *p = g_spot[t];
+    g_spot_figures[t][0] = g_nvtx;
+    for (int i = 0; i < 128 && p[3] >= 0.02f; i++) {
+      int g = pc[i].group;
+      if (!pc[i].size || pc[i].shadow || pc[i].flame || lying[g] >= 0 || flat[g] || gem[g] || IsForSale(pc[i].who)) continue;
+      float cx = (left[g] + right[g]) * 0.5f + shift[g], z = line[g] - 2, dx = cx - p[0], dz = z - p[2], far = sqrtf(dx * dx + dz * dz);
+      if (far < 7 || far > 110) continue;
+      float u = (i & 15) * 16, v = (i >> 4) * 16, s = pc[i].size, side = dz < 0 ? -1 / far : 1 / far;
+      float h1 = base[g] + (foot[g] - pc[i].y) * stretch * small[g], h0 = h1 - s * stretch * small[g];
+      if (h1 > limit[g]) continue;
+      float a0 = (pc[i].x + shift[g] - cx) * small[g], a1 = a0 + s * small[g], ax = dz * side, az = -dx * side;
+      Quad((float[4][3]){ {cx + ax * a0, h1, z + az * a0}, {cx + ax * a1, h1, z + az * a1}, {cx + ax * a1, h0, z + az * a1}, {cx + ax * a0, h0, z + az * a0} },
+           (float[4][2]){ {u, v}, {u + s, v}, {u + s, v + s}, {u, v + s} }, (float[4]){ 1, 1, 1, 1 });
+    }
+    g_spot_figures[t][1] = g_nvtx;
+  }
+  g_torch_end = g_nvtx;
 }
 
 // Mist lies in every cave, and in the rooms of the dungeons that have no light of
@@ -2905,6 +4468,33 @@ static void BuildCharge(void) {
   }
 }
 
+// The crystal: eight facets that let through what is inside, those at the back first.
+static void BuildGem(void) {
+  if (g_gem.power <= 0.01f) return;
+  const float *at = g_gem.at, up = 1.0f / cosf(kPitch), lean = 0.5f * tanf(kPitch), tilt = 0.5f * sinf(kPitch);
+  float s = g_gem.size * 0.84f, r = 19 * s, h = 31 * s, q = g_gem.power;
+  int first = g_nvtx;
+  FrontQuad(at[0] - 90 * s, at[0] + 90 * s, at[2] - r - 1, at[1] - 90 * s * up, at[1] + 90 * s * up, -1, 1, -1, 1, -2000 - q, -2000 - q);
+  for (int i = first; i < g_nvtx; i++) BringNearer(&g_vtx[i], 90);  // or the floor cuts it off
+  for (int front = 0; front < 2; front++) {
+    for (int i = 0; i < 8; i++) {
+      float a = g_gem.turn + (i & 3) * 1.5708f, way = i < 4 ? 1 : -1;
+      float x0 = sinf(a) * r, z0 = cosf(a) * r, x1 = sinf(a + 1.5708f) * r, z1 = cosf(a + 1.5708f) * r;
+      // where it faces
+      float n[3] = { sinf(a + 0.7854f) * h, way * r * 0.7071f, cosf(a + 0.7854f) * h };
+      float len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) + 1e-6f;
+      if ((n[1] * tilt + n[2] > 0) != front) continue;
+      float light = (n[0] * -0.42f + n[1] * 0.55f + n[2] * 0.72f) / len;
+      light = fminf(fmaxf(0.5f + 0.5f * light, 0), 1);
+      float code = -1000 - (int)(light * 31) * 2 - fminf(fmaxf(q, 0.01f), 1);
+      float p[3][3] = { {0, way * h, 0}, {x0, 0, z0}, {x1, 0, z1} };
+      static const float uv[3][2] = { {1, 0}, {0, 1}, {0, 0} };
+      for (int j = 0; j < 3; j++)
+        Put(at[0] + p[j][0], at[1] + p[j][1] * up + p[j][2] * lean, at[2] + p[j][2], uv[j][0], uv[j][1], code);
+    }
+  }
+}
+
 // Light hanging in the air: the beam of the window and the glow of the fire.
 static void BuildGlows(void) {
   if (g_sun_power > 0) {
@@ -2917,6 +4507,23 @@ static void BuildGlows(void) {
                           {x + t0 * kSunDir[0], 0, z + t0 * kSunDir[2]}, {x, y0, z} },
            (float[4][2]){ {0, -1}, {1, -1}, {1, 1}, {0, 1} },
            (float[4]){ 0.075f, 0.075f, 0.075f, 0.075f });
+    }
+  }
+  for (int n = 0; n < g_num_panes && g_strike > 0; n++) {
+    const Panes *q = &g_panes[n];
+    float dir[3], y = (q->y0 + q->y1) * 0.5f, x = q->x + q->side * 2.5f, s = -80 - 0.75f * g_strike;
+    StrikeDir(dir);
+    for (int i = 0; i < q->count; i++) {
+      float z = q->z + 10 + i * kPaneStep;
+      Quad((float[4][3]){ {x, y + 34, z - 30}, {x, y + 34, z + 30}, {x, y - 34, z + 30}, {x, y - 34, z - 30} },
+           (float[4][2]){ {-1, -1}, {1, -1}, {1, 1}, {-1, 1} }, (float[4]){ s, s, s, s });
+      if (n != g_strike_row) continue;
+      for (int k = 0; k < 4; k++) {  // the way it takes through the air
+        float at = z - 7 + k * 4.7f, t0 = 62, t1 = 74;
+        Quad((float[4][3]){ {q->x, q->y1, at}, {q->x + t1 * dir[0], q->y1 + t1 * dir[1], at + t1 * dir[2]},
+                            {q->x + t0 * dir[0], q->y0 + t0 * dir[1], at + t0 * dir[2]}, {q->x, q->y0, at} },
+             (float[4][2]){ {0, -1}, {1.3f, -1}, {1.3f, 1}, {0, 1} }, (float[4]){ 0.05f, 0.05f, 0.05f, 0.05f });
+      }
     }
   }
   if (g_fire_power > 0) {
@@ -2993,16 +4600,22 @@ static bool MergeLayers(void) {
   for (int z = 0; z < g_th; z++) {
     for (int x = 0; x < g_tw; x++) {
       int i = z * 64 + x, t = top[i] & 0x3ff;
-      bool lower = false;
+      bool lower = false, strip = false;
       if (layered) {
         lower = top_attr[i] == 0x1c || (top_attr[i] != 0x20 && IsBlankTile(top[i]));
         // the way out of the sunken floor passes below the wall
         if (!lower && t != fill[0] && t != fill[1] && t != fill[2] && t != fill[3] && (top_attr[i] == 1 || top_attr[i] == 4))
           for (int k = IntMax(x - 1, 0); k <= IntMin(x + 1, g_tw - 1); k++)
             lower |= (low_attr[z * 64 + k] & 0xfe) == 0x8e;
+        // the side of a bridge is drawn like a bank, but the floor below goes on underneath
+        strip = !lower && (top_attr[i] & 0xf8) == 0x28 && IsFloorAttr(low_attr[i]) && !IsBlankTile(low[i]);
+        lower |= strip;
       }
+      g_strip[z][x] = strip;
       uint16 tile = lower ? low[i] : top[i];
       uint8 attr = lower ? low_attr[i] : top_attr[i];
+      // lava is drawn on the layer below, in the holes of the one that is walked on
+      if (!lower && attr == 0x20 && IsBlankTile(tile) && (g_zenv.ppu->screenEnabled[1] & 1) && IsPool(x, z)) tile = low[i];
       changed |= g_map[z][x] != tile || g_attr[z][x] != attr || g_lower[z][x] != lower;
       g_map[z][x] = tile, g_attr[z][x] = attr, g_lower[z][x] = lower;
     }
@@ -3023,6 +4636,17 @@ static bool MergeLayers(void) {
   changed |= n != g_num_bars || memcmp(bars, g_bars, n * sizeof(Bar)) != 0;
   memcpy(g_bars, bars, n * sizeof(Bar));
   g_num_bars = n;
+  g_num_sheets = 0;
+  memset(g_film, 0, sizeof(g_film));
+  for (int i = 0; i < g_tw * g_th && !n && HasSheet(); i++) {
+    int x = i % g_tw, z = i / g_tw, k = 0;
+    uint16 e = low[z * 64 + x];
+    if (g_lower[z][x] || IsBlankTile(e) || low_attr[z * 64 + x] == 0x1c || IsPool(x, z)) continue;
+    while (k < g_num_sheets && g_sheet_tile[k] != e) k++;
+    if (k == IntMin(g_tw * kBarRows, countof(g_sheet_tile))) continue;
+    if (k == g_num_sheets) g_sheet_tile[g_num_sheets++] = e;
+    g_film[z][x] = k + 1;
+  }
   return changed;
 }
 
@@ -3031,9 +4655,14 @@ static bool MergeLayers(void) {
 // in front of it stays as it is.
 enum { kSceneY = 31, kSceneW = 256, kSceneH = 144, kTitleMaxW = 448, kTitleMaxH = 240 };
 
+// From when the landscape appears until it has faded to black for the story.
+static bool IsTitleShown(void) {
+  return main_module_index == 0 ? submodule_index == 7 || submodule_index == 8 : main_module_index == 20 && attract_state == 0;
+}
+
 bool Room3D_HasTitleScene(int width, int height) {
   const Ppu *ppu = g_zenv.ppu;
-  return main_module_index == 0 && submodule_index == 7 && ppu->mode == 1 &&
+  return IsTitleShown() && ppu->mode == 1 &&
          ((ppu->screenEnabled[0] | ppu->screenEnabled[1]) & 2) && width > kSceneW && width <= kTitleMaxW && height <= kTitleMaxH;
 }
 
@@ -3127,16 +4756,17 @@ static void GlowBlur(float *p, int n, int step, int radius) {
 void Room3D_TitleGlow(uint8 *pixels, int pitch, int width, int height, int scale) {
   static float near[kGlowH][kGlowW], far[kGlowH][kGlowW];
   static uint32 ticks;
-  if (!Room3D_IsOn() || main_module_index != 0 || width > kGlowW * 4 || height > kGlowH * 4)
+  if (!Room3D_IsOn() || (main_module_index != 0 && !IsTitleShown()) || width > kGlowW * 4 || height > kGlowH * 4)
     return;
   int gw = (width + 3) / 4, gh = (height + 3) / 4;
   bool any = false;
+  int dark = 4 * g_zenv.ppu->brightness;  // what counts as gold fades out with the picture
   memset(near, 0, sizeof(near));
   for (int y = 0; y < height; y++) {
     const uint8 *s = pixels + y * scale * pitch;
     for (int x = 0; x < width; x++, s += 4 * scale) {
       int b = s[0], g = s[1], r = s[2];
-      if (r > 60 && g * 10 > r * 6 && g <= r && b * 2 < r)
+      if (r > dark && g * 10 > r * 6 && g <= r && b * 2 < r)
         near[y / 4][x / 4] += r * (1.0f / (255 * 16)), any = true;
     }
   }
@@ -3185,22 +4815,46 @@ static float PaletteLevel(void) {
   return full > 0 ? fminf((float)now / full, 1) : 1;
 }
 
-void Room3D_Capture(int width, int height, uint32 render_flags) {
+static void CaptureScene(int width, int height, uint32 render_flags) {
   bool was_active = g_active;
   bool was_world = g_world && was_active;
   g_active = g_world = false;
+  bool held = g_warp.holds;
+  bool was_across = g_warp.across;
+  UpdateWarp(was_active);
+  if (g_warp.across && !was_across) was_active = was_world = false;  // all of it is new there
+  if (g_warp.holds && !g_warp.across) {
+    if (!held) TakeLinkOut();
+    g_ticks++;
+    g_active = true, g_world = was_world;
+    return;
+  }
+  g_num_solo = 0;
   UpdateEnd(!was_active);
+  UpdateMaiden(was_active && !was_world);
   // it fades out here and is back at once in red; the light sees to that
   if (HasFallen() && submodule_index == 3 && was_active && Room3D_IsLit()) g_zenv.ppu->brightness = 15;
   if (width <= kOverlayMaxW && height <= kOverlayMaxH && ShouldDrawWorld()) {
     g_world = true;
+    g_strike = 0;
     kPitch = 0.80f;
+    if (g_warp.on) {  // with the colours it is going to have
+      uint16 now[240];
+      memcpy(now, g_zenv.ppu->cgram, sizeof(now));
+      memcpy(g_zenv.ppu->cgram, aux_palette_buffer, sizeof(now));
+      World_NewColors();
+      CaptureWorld(width, height, render_flags, was_world);
+      memcpy(g_zenv.ppu->cgram, now, sizeof(now));
+      World_NewColors();
+      TakeLinkOut();
+      return;
+    }
     CaptureWorld(width, height, render_flags, was_world);
     return;
   }
   was_active &= !was_world;
   kPitch = 0.86f;
-  if (!ShouldDraw() || width > kOverlayMaxW || height > kOverlayMaxH || ((IsVictory() || IsDying()) && !was_active))
+  if (!ShouldDraw() || width > kOverlayMaxW || height > kOverlayMaxH || ((IsVictory() || IsDying()) && !was_active && !g_maiden_late))
     return;
 
   // The game scrolls to the room next door, which means nothing here. Show the
@@ -3219,7 +4873,7 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
   int tw = quadrant_fullsize_x == 2 ? 64 : 32, th = quadrant_fullsize_y == 2 ? 64 : 32;
   int org_x = tw == 64 ? 0 : (link_x_coord >> 8 & 1) * 32, org_z = th == 64 ? 0 : (link_y_coord >> 8 & 1) * 32;
   static int last_room = -1;
-  int room = IsVictory() ? last_room : dungeon_room_index;
+  int room = g_maiden_late ? MaidenRoom() : IsVictory() ? last_room : dungeon_room_index;
   // On a staircase the number is already that of the next room, while this one is still
   // seen as it fades out: that goes on until there are other tiles.
   static uint32 last_sum;
@@ -3239,6 +4893,9 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
   uint8 now = ready | (g_zenv.ppu->brightness != 0) | (main_module_index == 7 && submodule_index == 0) << 1;
   changed |= now != ready;
   ready = now;
+  bool keeps = g_maiden && !g_maiden_late;
+  if (keeps) moved = changed = false;
+  if (g_maiden_late) moved = changed = true;
   // What can be walked on comes row by row in the next frames, and the shape depends on
   // it: until then what it is going to be is used.
   static bool arriving;
@@ -3249,21 +4906,25 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
     TraceRoom(last_room);
   }
   g_tw = tw, g_th = th, g_org_x = org_x, g_org_z = org_z;
+  if (g_maiden_late) arriving = false, BringRoomBack(true);
   static uint8 attrs[0x2000];
   if (arriving) memcpy(attrs, dung_bg2_attr_table, 0x2000), memcpy(dung_bg2_attr_table, g_early_attr, 0x2000);
-  changed |= MergeLayers();
+  if (!keeps) changed |= MergeLayers();
   if (changed)
     usable = SortCells();
   if (!usable) {
     if (arriving) memcpy(dung_bg2_attr_table, attrs, 0x2000);
+    if (g_maiden_late) BringRoomBack(false);
     return;
   }
   uint8 pal[256][3];
   BuildPalette(pal);
-  if (!HasFallen()) {
+  if (!HasFallen() && !keeps) {
     BuildRoomTexture(pal);
+    UpdateWater(moved);
     BuildBarTexture(pal);
     BuildPotTexture();
+    BuildWaterTexture(pal);
   }
   // surroundings: the filler around the room, darkened
   for (int i = 0; i < 3; i++)
@@ -3274,26 +4935,45 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
       if (!memcmp(&g_room_px[i * 4], sky, 3)) g_room_px[i * 4 + 3] = 0;
   }
 
-  if (FollowPegs(moved) || changed) {
+  if (!keeps && (FollowPegs(moved) || changed)) {
     g_nvtx = 0;
     BuildRoom();
     g_room_end = g_nvtx;
+    BuildRailings();
+    g_rail_end = g_nvtx;
   }
   if (arriving) memcpy(dung_bg2_attr_table, attrs, 0x2000);
-  g_nvtx = g_room_end;
+  if (g_maiden_late) {
+    BringRoomBack(false);
+    BuildPalette(pal);
+  }
+  g_nvtx = g_rail_end;
+  BuildWater();
+  g_sheet_start = g_nvtx;
+  BuildSheet();
+  g_water_end = g_nvtx;
   FollowTorches(moved);
   UpdateCharge(moved);
   KeepFallen(true);
+  UpdateDeaths(moved);
   BuildSprites(pal, UpdateLamp(moved));
   KeepFallen(false);
+  UpdateStrike(moved);
   BuildGlows();
+  UpdateShines(moved);
+  BuildShines();
+  BuildDeaths();
   BuildCharge();
+  BuildGem();
+  BuildMagicShadows();
 
   const Ppu *ppu = g_zenv.ppu;
   int fixed = IntMax(IntMax(ppu->fixedColorR, ppu->fixedColorG), ppu->fixedColorB);
   if (!HasFallen()) g_dark = dung_want_lights_out ? fixed / 31.0f : 0;
   g_glow_level = ppu->brightness / 15.0f * (dung_want_lights_out ? 1.0f : (ppu->mathEnabled & 2) ? 1.0f - fixed / 31.0f : 1.0f);
-  if (main_module_index == 7 && submodule_index == 24)  // the room fades by its colors, before the maiden speaks
+  if (g_maiden)
+    g_fade = ppu->brightness / 15.0f;
+  else if (main_module_index == 7 && submodule_index == 24)  // the room fades by its colors, before the maiden speaks
     g_glow_level *= subsubmodule_index ? 0 : 1 - IntMin(palette_filter_countdown, 32) / 32.0f;
   else if (main_module_index == 7 && submodule_index)
     g_glow_level *= PaletteLevel();  // and on staircases
@@ -3302,22 +4982,39 @@ void Room3D_Capture(int width, int height, uint32 render_flags) {
   CaptureOverlay(width, height, render_flags);
 
   float x = LinkX(), z = LinkZ();
+  // after a fall the game scrolls back to where he is going to appear before it puts him there
+  static int back;
+  bool falls = main_module_index == 7 && submodule_index == 20 && !moved;
+  back = falls ? back + 1 : 0;
+  if (falls) x += (int16)(link_x_coord_cached - link_x_coord), z += (int16)(link_y_coord_cached - link_y_coord);
   float tx = tw == 32 ? 128 + (x + 8 - 128) * 0.22f : fminf(fmaxf(x + 8, 150), tw * 8 - 150);
   float tz = th == 32 ? 146 + (z + 24 - 152) * 0.22f : fminf(fmaxf(z + 14, 122), th * 8 - 112);
   float k = moved ? 1.0f : g_end > 0 ? 0.045f : 0.12f;
+  if (falls) {
+    int left = IntMax(abs(BG2HOFS_copy2 - BG2HOFS_copy2_cached), abs(BG2VOFS_copy2 - BG2VOFS_copy2_cached)) / 2;  // frames
+    k = fminf(2.0f / (left + 8), 0.12f) * fminf(back / 20.0f, 1);
+  }
   if (HasFallen() && submodule_index < 13) tx = x + 8, tz = z + 24 - kEndAhead;  // he lies below the letters
+  if (g_maiden) tx = x + 8, tz = z + 24 - kGemAhead, k = g_maiden_late ? 1 : 0.045f;
   g_cam_x += (tx - g_cam_x) * k;
-  g_cam_y += (FloorBelow(x + 8, z + 20) - g_cam_y) * k;
+  g_cam_y += ((IsBelow(kOwner_Link, x + 8, z + 20) ? 0 : FloorBelow(x + 8, z + 20)) - g_cam_y) * k;
   g_cam_z += (tz - g_cam_z) * k;
   g_focus_z += (z + 20 - g_focus_z) * k;
   g_active = true;
 }
 
+void Room3D_Capture(int width, int height, uint32 render_flags) {
+  uint16 colors[128];
+  bool calm = CalmColors(colors);
+  CaptureScene(width, height, render_flags);
+  if (calm) memcpy(g_zenv.ppu->cgram, colors, sizeof(colors));
+}
+
 // ---------------------------------------------------------------- gl
 
 static GLuint g_prog, g_depth_prog, g_blur_prog, g_post_prog, g_mist_prog;
-static GLuint g_vao, g_vbo, g_tex[3];
-static GLuint g_shadow_tex[3], g_shadow_fbo[3];      // fire, window, lamp
+static GLuint g_vao, g_vbo, g_tex[4];
+static GLuint g_shadow_tex[4], g_shadow_fbo[4];      // fire, window, lamp, torches
 static GLuint g_scene_tex, g_scene_depth, g_scene_fbo;
 static GLuint g_blur_tex[4], g_blur_fbo[4];          // half size x2, quarter size x2
 static GLuint g_mist_tex, g_mist_fbo;                // a third of the size
@@ -3377,7 +5074,7 @@ static void MakeTexture(GLuint *tex, int filter) {
 static bool InitShadowMaps(void) {
   bool ok = true;
   GLenum none = GL_NONE;
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 4; i++) {
     MakeTexture(&g_shadow_tex[i], GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
@@ -3411,10 +5108,10 @@ static bool ResizeTargets(int w, int h) {
   glBindTexture(GL_TEXTURE_2D, g_scene_tex);
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
   glBindTexture(GL_TEXTURE_2D, g_scene_depth);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, w, h, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
   glBindFramebuffer(GL_FRAMEBUFFER, g_scene_fbo);
   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_scene_tex, 0);
-  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g_scene_depth, 0);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, g_scene_depth, 0);
   bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
   for (int i = 0; i < 4; i++) {
     int s = i < 2 ? 2 : 4;
@@ -3439,13 +5136,23 @@ void Room3D_InitGL(bool opengl_es) {
     layout(location = 0) in vec3 aPos;
     layout(location = 1) in vec2 aUv;
     layout(location = 2) in float aShade;
+    layout(location = 3) in float aBack;
     uniform mat4 mvp;
+    uniform bool apart;   // the depth is that of another place, see Vtx
+    uniform vec4 from;    // the eye; nothing gets nearer to it than this line
+    uniform float roof;   // who is below a bridge casts no shadow above it
     out vec3 pos;
     out vec2 uv;
     out float shade;
     void main() {
-      gl_Position = mvp * vec4(aPos, 1.0);
       pos = aPos;
+      if (aBack < 0.0) pos.y = min(pos.y, roof);
+      gl_Position = mvp * vec4(pos, 1.0);
+      if (apart && aBack != 0.0) {
+        float z = min(pos.z + aBack, max(from.w, pos.z));
+        vec4 p = mvp * vec4(mix(pos, from.xyz, (z - pos.z) / (from.z - pos.z)), 1.0);
+        gl_Position.z = p.z / p.w * gl_Position.w;
+      }
       uv = aUv;
       shade = aShade;
     }
@@ -3458,6 +5165,7 @@ void Room3D_InitGL(bool opengl_es) {
     uniform sampler2DShadow fireMap;
     uniform sampler2DShadow sunMap;
     uniform int mode;
+    uniform float veil;  // how much of it is seen of what is seen through
     uniform vec2 size;
     uniform bool lit;
     uniform vec3 eye;
@@ -3469,18 +5177,29 @@ void Room3D_InitGL(bool opengl_es) {
     uniform vec3 sunColor;
     uniform vec4 window;
     uniform float windowX;
+    uniform vec2 panes;      // how far one window is from the next, how many
+    uniform vec3 strike;     // light behind the glass
+    uniform vec2 glass;      // and the heights it is at
     uniform vec3 ambient;
     uniform sampler2DShadow lampMap;
     uniform vec3 lampPos;
     uniform vec3 lampColor;
     uniform vec4 lampView;
     uniform int spots;
-    uniform vec4 spot[16];
-    uniform vec3 spotColor[16];
+    uniform vec4 spot[24];
+    uniform vec3 spotColor[24];
+    uniform int torches;     // the first ones: they cast shadows
+    uniform int magicFrom, magicTo;   // and these, from one to before the other
+    uniform sampler2DShadow torchMap;
+    uniform vec4 torchView;
     uniform float glow;
+    uniform float day;  // the glow is seen in the light of the sun
     uniform bool outdoor;
+    uniform float zoom;
     uniform vec4 fallen;     // Link on the floor; how far the light is gone
     uniform vec3 fallenTint; // what is left of it
+    uniform vec4 gem;        // the crystal of the maiden, and how bright it is
+    uniform float gemTurn;
     uniform vec3 haze;
     uniform vec3 chargePos;
     uniform vec3 chargeColor;
@@ -3490,6 +5209,7 @@ void Room3D_InitGL(bool opengl_es) {
     uniform vec3 fogColor;
     uniform vec3 fogEnd;     // where the woods end; amount everywhere, with the rain
     uniform vec3 skyColor;   // of the clouds themselves
+    uniform vec2 pool;       // where the drawing of the water is
     uniform vec4 sky;        // how fair it is, strength of the rays, how far the clouds have drifted
     out vec4 color;
 
@@ -3609,6 +5329,26 @@ void Room3D_InitGL(bool opengl_es) {
       return sum / 20.0;
     }
 
+    // every torch looks down on what is around it, see DrawTorchMap
+    float torchVisible(int i, vec3 d, float far) {
+      float w = torchView.w - d.y;
+      if (w < 3.5) return 1.0;
+      vec2 s = d.xz * torchView.x / w;
+      float out1 = max(abs(s.x), abs(s.y));
+      if (out1 > 0.96) return 1.0;
+      float z = (torchView.y - torchView.z / (w - 0.8)) * 0.5 + 0.5;
+      vec2 cell = vec2(float(i & 3), float(i >> 2));
+      float radius = (0.9 + far * 0.028) * torchView.x / w;
+      float sum = 0.0;
+      for (int k = 0; k < 8; k++) {
+        float a = float(k) * 2.39996;
+        float r = sqrt((float(k) + 0.5) / 8.0) * radius;
+        vec2 t = clamp(s + r * vec2(cos(a), sin(a)), -0.985, 0.985);
+        sum += texture(torchMap, vec3((cell + t * 0.5 + 0.5) * 0.25, z));
+      }
+      return mix(1.0, sum / 8.0, smoothstep(3.5, 9.0, w) * smoothstep(0.96, 0.78, out1));
+    }
+
     vec3 lighting(vec3 p, vec3 n, bool sprite) {
       vec3 sum = ambient;
       if (chargeColor.b > 0.0) {
@@ -3631,11 +5371,28 @@ void Room3D_InitGL(bool opengl_es) {
         if (f > 0.0)
           sum += sunColor * f * visible(sunMap, sunMat, p + (sprite ? -sunDir * 9.0 : n * 1.6), 0.006);
         if (sky.x > 0.0) sum *= 1.0 - 0.30 * sky.x * cloud(through(p));
-        return sum;
+        // by day there would be little to see of what the magic does not reach
+        float dim = 0.0, reached = 0.0;
+        for (int i = 0; i < spots; i++) {
+          vec3 e = spot[i].xyz - p;
+          float far = length(e);
+          float g = sprite ? 0.5 : clamp(dot(n, e / max(far, 0.01)) * 0.7 + 0.3, 0.0, 1.0);
+          float near = 1.0 / (1.0 + far * far / 1500.0);
+          if (i >= magicFrom && i < magicTo && !sprite && near > 0.05 && spot[i].w > 0.02)
+          {
+            float seen = mix(1.0, torchVisible(i - magicFrom, n * 1.2 - e, far), smoothstep(0.05, 0.12, near));
+            g *= seen;
+            float a = near * min(spot[i].w * 2.0, 1.0);
+            dim += a * (1.0 - seen), reached += a * seen;
+          }
+          sum += spotColor[i] * (spot[i].w * g * near);
+        }
+        return sum * (1.0 - 0.45 * min(dim / (1.0 + 3.0 * reached), 1.0));
       }
       if (dot(sunColor, vec3(1.0)) > 0.0) {
         float t = (p.x - windowX) / sunDir.x;
         vec3 q = p - sunDir * t;
+        if (panes.y > 0.0) q.z -= panes.x * clamp(floor((q.z - window.z + (panes.x - window.w + window.z) * 0.5) / panes.x), 0.0, panes.y - 1.0);
         float e = 1.5 + max(t, 0.0) * 0.045;
         float hole = smoothstep(window.x - e, window.x + e, q.y) * smoothstep(window.y + e, window.y - e, q.y)
                    * smoothstep(window.z - e, window.z + e, q.z) * smoothstep(window.w + e, window.w - e, q.z);
@@ -3654,12 +5411,29 @@ void Room3D_InitGL(bool opengl_es) {
         sum += lampColor * f / (1.0 + far * far / 3200.0) *
                (sprite && far < 12.0 ? 1.0 : lampVisible(p + (sprite ? g * 11.0 : n * 1.2 + g * 0.6), 0.035));
       }
+      float near_all = 0.0, hidden = 0.0;
       for (int i = 0; i < spots; i++) {
         vec3 e = spot[i].xyz - p;
         float far = length(e);
         float f = sprite ? 0.5 : clamp(dot(n, e / max(far, 0.01)) * 0.7 + 0.3, 0.0, 1.0);
-        sum += spotColor[i] * (spot[i].w * f / (1.0 + far * far / 1500.0));
+        float near = 1.0 / (1.0 + far * far / 1500.0);
+        float share = near * near * near * min(spot[i].w, 1.0);
+        near_all += share;
+        if (i < torches && !sprite && near > 0.09 && spot[i].w > 0.02) {
+          float seen = mix(1.0, torchVisible(i, n * 1.2 - e, far), smoothstep(0.09, 0.18, near));
+          f *= seen;
+          hidden += share * (1.0 - seen);
+        }
+        if (i >= magicFrom && i < magicTo && !sprite && near > 0.05 && spot[i].w > 0.02) {
+          float seen = mix(1.0, torchVisible(i - magicFrom + torches, n * 1.2 - e, far), smoothstep(0.05, 0.12, near));
+          f *= seen;
+          hidden += 0.6 * share * (1.0 - seen);
+        }
+        sum += spotColor[i] * (spot[i].w * f * near);
       }
+      // what a flame does not reach is darker than the rest of the room, more so
+      // close to it and when no other flame is near
+      sum *= 1.0 - 0.85 * hidden / (near_all + 0.05);
       return sum;
     }
 
@@ -3670,6 +5444,62 @@ void Room3D_InitGL(bool opengl_es) {
         return;
       }
       if (mode == 3) {
+        if (shade < -4999.0) {
+          // around a fairy, magic and the like
+          float r = max(1.0 - length(uv), 0.0);
+          float code = -5000.0 - shade;
+          float kind = floor(code * 0.1);
+          vec3 rim = kind < 1.5 ? vec3(0.62, 0.52, 1.0) : kind < 2.5 ? vec3(0.22, 0.34, 1.0) : kind < 3.5 ? vec3(1.0, 0.14, 0.10) : vec3(0.20, 0.52, 1.0);
+          vec3 core = kind < 1.5 ? vec3(1.0, 0.86, 0.96) : kind > 2.5 && kind < 3.5 ? vec3(1.0, 0.66, 0.50) : vec3(0.80, 0.92, 1.0);
+          color = vec4(mix(rim, core, r) * (code - 10.0 * kind) * r * r * glow, 0.0);
+          return;
+        }
+        if (shade < -3999.0) {
+          // the skull breaks
+          float r = max(1.0 - length(uv), 0.0);
+          color = vec4(vec3(1.0, 0.84, 0.60) * (-4000.0 - shade) * r * r * glow, 0.0);
+          return;
+        }
+        if (shade < -2999.0) {
+          // a puff of smoke, round and with pixels of its own
+          float code = -3000.0 - shade;
+          float seed = floor(code * 0.5);
+          float life = code - 2.0 * seed;
+          float k = max(abs(dFdx(pos.x) / dFdx(uv.x)), 1.0);
+          vec2 g = (floor(uv * k) + 0.5) / k;
+          float r = length(g) + (noise(g * 2.2 + seed * 7.3) - 0.5) * 0.60;
+          if (r > 0.92 || noise(g * 3.1 - seed * 3.7) < 0.95 - life * 1.25) discard;
+          vec3 m = normalize(vec3(g.x, -g.y, sqrt(max(1.0 - min(dot(g, g), 1.0), 0.02))));
+          float t = floor((dot(m, vec3(-0.42, 0.76, 0.49)) * 0.5 + 0.5 - 0.22 * smoothstep(0.55, 0.92, r)) * 5.0) / 4.0;
+          vec3 c = mix(vec3(0.30, 0.29, 0.40), vec3(0.96, 0.94, 0.92), clamp(t, 0.0, 1.0));
+          if (lit) c *= min(lighting(pos, m, true), vec3(0.98));
+          float a = 0.86 * smoothstep(0.0, 0.35, life);
+          color = vec4(c * a * glow, a);
+          return;
+        }
+        if (shade < -1999.0) {
+          // the light around the crystal
+          float r = max(1.0 - length(uv), 0.0);
+          color = vec4(vec3(0.16, 0.24, 0.80) * (-2000.0 - shade) * r * r * (0.3 + 0.7 * smoothstep(0.05, 0.38, length(uv))), 0.0);
+          return;
+        }
+        if (shade < -999.0) {
+          // a facet of it, with bright edges
+          float code = -1000.0 - shade;
+          float light = floor(code * 0.5) / 31.0;
+          float power = code - 2.0 * floor(code * 0.5);
+          vec3 b = vec3(uv, 1.0 - uv.x - uv.y);
+          vec3 w = max(fwidth(b), vec3(0.0001));
+          vec3 line = smoothstep(w * 1.6, vec3(0.0), b);
+          float edge = max(line.x, max(line.y, line.z));
+          float rim = smoothstep(0.16, 0.0, min(b.x, min(b.y, b.z)));
+          vec3 c = mix(vec3(0.10, 0.10, 0.52), vec3(0.62, 0.70, 1.30), light * light);
+          c *= 0.80 + 0.35 * uv.x;
+          c += vec3(0.8, 0.9, 1.0) * pow(light, 10.0) * 0.5;
+          float a = 0.34 + 0.22 * light;
+          color = vec4((c * a + vec3(0.45, 0.55, 1.0) * (edge * 0.45 + rim * 0.12)) * power, a * power);
+          return;
+        }
         if (shade < -99.0) {
           // light around a piece of the sword, by the distance to its pixels
           float code = -100.0 - shade;
@@ -3697,6 +5527,12 @@ void Room3D_InitGL(bool opengl_es) {
           color = vec4(c * power * glow, aura * 0.55 * power * glow);
           return;
         }
+        if (shade < -79.0) {
+          // lightning behind a window
+          float r = max(1.0 - length(uv), 0.0);
+          color = vec4(vec3(0.46, 0.60, 1.0) * (-80.0 - shade) * r * r * glow, 0.0);
+          return;
+        }
         if (shade < -69.0) {
           // the sweep: brightest at its head and along the edge
           float a = pow(1.0 - uv.x, 1.6) * (0.18 + 0.82 * pow(uv.y, 5.0)) * smoothstep(1.0, 0.93, uv.y) * (-70.0 - shade) * glow;
@@ -3722,7 +5558,10 @@ void Room3D_InitGL(bool opengl_es) {
           color = vec4(chargeColor * (-30.0 - shade) * r * r * glow, 1.0);
         } else if (shade < -19.0) {
           float r = max(1.0 - length(uv), 0.0);
-          color = vec4(vec3(1.3, 0.8, 0.4) * (-20.0 - shade) * r * r * glow, 1.0);
+          float p = (-20.0 - shade) * r * r * glow;
+          // in the sun it covers some of the grass: added to that, fire turns pale and yellow
+          color = vec4(mix(vec3(1.3, 0.8, 0.4), vec3(1.30, 0.50, 0.10), day) * p, day * min(p * 0.9, 0.7));
+          return;
         } else if (shade < -9.0) {
           float r = max(1.0 - length(uv), 0.0);
           color = vec4(lampColor * (-10.0 - shade) * r * r * glow, 1.0);
@@ -3734,6 +5573,21 @@ void Room3D_InitGL(bool opengl_es) {
           color = vec4(sunColor * shade * v * (1.0 - uv.x * 0.75) * glow, 1.0);
         }
         color.a = 0.0;  // only adds light
+        return;
+      }
+      if (mode == 5) {
+        float t = fog.z * 625.0;
+        vec2 w = max(fwidth(uv), vec2(0.0001));
+        // the drawing sways a little, whole pixels at a time
+        vec2 q = uv + floor(vec2(sin(uv.y * 0.16 + t * 0.035), sin(uv.x * 0.13 + t * 0.028)) * 1.3 + 0.5);
+        vec2 s = floor(q + 0.5);
+        q = s + clamp((q - s) / w, -0.5, 0.5);
+        vec3 c = texture(tex, (mod(q, 16.0) + pool) / size).rgb;
+        vec3 light = lit ? lighting(pos, vec3(0.0, 1.0, 0.0), false) : vec3(1.0);
+        vec2 g = floor(uv) + 0.5;
+        float shine = noise(g / vec2(15.0, 7.0) + vec2(t * 0.011, t * 0.007)) * noise(g / vec2(11.0, 6.0) - vec2(t * 0.009, 0.0) + 7.0);
+        c = c * 0.72 + vec3(0.12, 0.18, 0.25) * smoothstep(0.42, 0.60, shine);
+        color = vec4(c * light, 0.36);
         return;
       }
       vec2 p = uv;
@@ -3754,7 +5608,9 @@ void Room3D_InitGL(bool opengl_es) {
         color = vec4(haze, lit && shade < -1.5 ? 0.0 : 1.0);
         return;
       }
-      vec3 light = vec3(1.0);
+      vec3 light = vec3(1.0), through = vec3(0.0);
+      if (mode == 0 && strike.b > 0.0 && abs(normalize(n).x) > 0.8 && c.b > c.r * 1.15 && pos.y > glass.x && pos.y < glass.y)
+        through = (c.rgb * 1.6 + 0.35) * strike;
       // what stands outdoors brings how much it faces up instead of a shade
       bool stands = mode == 0 && shade > 1.9;
       if (lit) {
@@ -3770,7 +5626,8 @@ void Room3D_InitGL(bool opengl_es) {
       c.rgb *= stands ? 1.0 : shade;
       vec3 plain = c.rgb * (0.55 + 0.45 * min(light, 1.3));
       c.rgb *= light;
-      if (outdoor) c.rgb = mix(c.rgb, haze, smoothstep(540.0, 860.0, length(eye - pos)) * 0.8);
+      c.rgb += through;
+      if (outdoor) c.rgb = mix(c.rgb, haze, smoothstep(540.0, 860.0, length(eye - pos) / zoom) * 0.8);
       if (outdoor && fog.y + fogEnd.z > 0.0) c.rgb = mix(c.rgb, fogColor, mist(pos));
       if (outdoor && sky.x > 0.0) {
         // the woods have enough with their mist
@@ -3784,8 +5641,16 @@ void Room3D_InitGL(bool opengl_es) {
         float r = length(vec3(e.x * 0.92, e.z, mode == 1 ? 0.0 : max(e.y, 0.0) * 1.1));
         float beam = smoothstep(46.0, 12.0, r) * 0.80 + smoothstep(120.0, 20.0, r) * 0.16;
         c.rgb = mix(c.rgb, c.rgb * fallenTint + plain * vec3(0.92, 0.98, 1.12) * beam, fallen.w);
+        if (gem.w > 0.0) {
+          vec3 g = gem.xyz - pos;
+          float far = length(g);
+          float f = mode == 1 ? 0.6 : 0.25 + 0.75 * max(dot(n, g / max(far, 0.01)), 0.0);
+          // the facets send it around
+          float turn = 0.82 + 0.18 * sin(4.0 * atan(g.x, g.z) - 4.0 * gemTurn) * smoothstep(8.0, 40.0, length(g.xz));
+          c.rgb += plain * vec3(0.52, 0.66, 1.15) * (gem.w * f * turn * 1.15 / (1.0 + far * far / 3600.0));
+        }
       }
-      color = vec4(c.rgb, 1.0);
+      color = vec4(c.rgb, veil > 0.0 ? veil : 1.0);
     }
   );
   static const char kDepthFs[] = CODE(
@@ -3839,8 +5704,8 @@ void Room3D_InitGL(bool opengl_es) {
     uniform vec3 firePos;
     uniform vec3 fireColor;
     uniform int spots;
-    uniform vec4 spot[16];
-    uniform vec3 spotColor[16];
+    uniform vec4 spot[24];
+    uniform vec3 spotColor[24];
     out vec4 color;
 
     float hash(vec3 p) {
@@ -3941,33 +5806,40 @@ void Room3D_InitGL(bool opengl_es) {
     uniform sampler2D mist;
     uniform float misty;
     uniform vec4 charge;  // Link on the screen, how far the sword is charged, shape of the screen
+    uniform vec4 warp;  // whether it waves, rows of that, how far on to the next, how white it is
+    uniform float wave[30];
     out vec4 color;
     void main() {
-      float d = texture(depth, uv).r * 2.0 - 1.0;
+      vec2 at = uv;
+      if (warp.x > 0.0) {  // every line of the picture is pushed to the side
+        float r = max((1.0 - uv.y) * warp.y - warp.z, 0.0); int i = int(min(r, 28.0));
+        at.x += mix(wave[i], wave[i + 1], smoothstep(0.0, 1.0, min(r - float(i), 1.0)));
+      }
+      float d = texture(depth, at).r * 2.0 - 1.0;
       float z = 2.0 * lens.x * lens.y / (lens.x + lens.y - d * (lens.y - lens.x));
       float coc = smoothstep(range.x, range.y, abs(z - lens.z));
       // outdoors the sides go soft too, like a small model through a lens
-      coc = max(coc, rim * smoothstep(0.30, 0.56, abs(uv.x - 0.5)));
+      coc = max(coc, rim * smoothstep(0.30, 0.56, abs(at.x - 0.5)));
       // with the sword ready everything but Link drifts out of focus, the more the farther
       float away = 0.0; float dusk = 0.0;
       if (charge.z > 0.0) {
-        float far = length((uv - charge.xy) * vec2(charge.w, 1.0)); away = charge.z * smoothstep(0.10, 0.72, far); dusk = charge.z * (0.38 * smoothstep(0.05, 0.30, far) + 0.62 * smoothstep(0.30, 0.98, far));
+        float far = length((at - charge.xy) * vec2(charge.w, 1.0)); away = charge.z * smoothstep(0.10, 0.72, far); dusk = charge.z * (0.38 * smoothstep(0.05, 0.30, far) + 0.62 * smoothstep(0.30, 0.98, far));
         coc = max(coc, min(away * 1.5, 1.0));
       }
-      vec3 c = texture(tex, uv).rgb;
-      vec3 b1 = texture(blur1, uv).rgb;
-      vec3 b2 = texture(blur2, uv).rgb;
+      vec3 c = texture(tex, at).rgb;
+      vec3 b1 = texture(blur1, at).rgb;
+      vec3 b2 = texture(blur2, at).rgb;
       c = coc < 0.5 ? mix(c, b1, coc * 2.0) : mix(b1, b2, coc * 2.0 - 1.0);
       if (away > 0.35) {
         vec3 wide = b2;
         for (int i = 0; i < 12; i++) {
           float a = float(i) * 2.39996;
-          wide += texture(blur2, uv + sqrt(float(i) + 1.0) * 0.0052 * vec2(cos(a) / charge.w, sin(a))).rgb;
+          wide += texture(blur2, at + sqrt(float(i) + 1.0) * 0.0052 * vec2(cos(a) / charge.w, sin(a))).rgb;
         }
         c = mix(c, wide / 13.0, smoothstep(0.35, 0.95, away));
       }
       if (misty > 0.0) {
-        vec4 m = texture(mist, uv);
+        vec4 m = texture(mist, at);
         c = c * (1.0 - m.a) + m.rgb;
       }
       c += max(b2 - 0.52, 0.0) * 0.55;
@@ -3976,7 +5848,7 @@ void Room3D_InitGL(bool opengl_es) {
       c = mix(c, c * c * (3.0 - 2.0 * min(c, 1.0)), 0.22);
       vec2 v = uv - 0.5;
       c *= (1.0 - dot(v, v) * 0.55) * lens.w;
-      color = vec4(c, 1.0);
+      color = vec4(mix(c, vec3(1.0), warp.w), 1.0);
     }
   );
   g_prog = Link(opengl_es, kVs, kFs);
@@ -3994,12 +5866,14 @@ void Room3D_InitGL(bool opengl_es) {
   glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void *)0);
   glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void *)(3 * sizeof(float)));
   glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void *)(5 * sizeof(float)));
-  for (int i = 0; i < 3; i++)
+  glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(Vtx), (void *)(6 * sizeof(float)));
+  for (int i = 0; i < 4; i++)
     glEnableVertexAttribArray(i);
   glBindVertexArray(0);
 
-  for (int i = 0; i < 3; i++)
+  for (int i = 0; i < 4; i++)
     MakeTexture(&g_tex[i], i == 0 ? GL_LINEAR : GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);  // the sky goes on to both sides
   g_effects = g_depth_prog && g_blur_prog && g_post_prog && InitShadowMaps();
   if (!g_effects)
     SDL_Log("room3d: no lighting on this device");
@@ -4009,6 +5883,7 @@ void Room3D_InitGL(bool opengl_es) {
   glUniform1i(Loc(g_prog, "fireMap"), 1);
   glUniform1i(Loc(g_prog, "sunMap"), 2);
   glUniform1i(Loc(g_prog, "lampMap"), 4);
+  glUniform1i(Loc(g_prog, "torchMap"), 6);
   if (g_post_prog) {
     glUseProgram(g_post_prog);
     glUniform1i(Loc(g_post_prog, "depth"), 1);
@@ -4025,12 +5900,14 @@ void Room3D_InitGL(bool opengl_es) {
   g_gl_ready = true;
 }
 
-static const float kNear = 60, kFar = 1200;
+static float Zoom(void) { return g_world ? g_zoom : 1; }
+#define kNear (60 * Zoom())
+#define kFar (1200 * Zoom())
 
 static void CameraEye(float eye[3]) {
   eye[0] = g_cam_x;
-  eye[1] = 8 + g_cam_y + kCamDist * sinf(kPitch);
-  eye[2] = g_cam_z + kCamDist * cosf(kPitch);
+  eye[1] = 8 + g_cam_y + kCamDist * Zoom() * sinf(kPitch);
+  eye[2] = g_cam_z + kCamDist * Zoom() * cosf(kPitch);
 }
 
 // Looks from |eye| along |dir|. fx, fy scale the picture; perspective if |persp|.
@@ -4077,9 +5954,31 @@ static void DrawWorldCasters(const float mat[16]) {
   glUniform1i(Loc(g_depth_prog, "cut"), 1);
   glDrawArrays(GL_TRIANGLES, g_shadow_end, g_flame_start - g_shadow_end);
   glDrawArrays(GL_TRIANGLES, g_sprite_end, g_caster_end - g_sprite_end);
-  glUniform2f(Loc(g_depth_prog, "size"), kWTexW, kWTexH);
+  glUniform2f(Loc(g_depth_prog, "size"), g_wcols * 8, g_wrows * 16);
   BindTexture(0, g_tex[0]);
   glDrawArrays(GL_TRIANGLES, 0, g_room_end);
+}
+
+// The railings are in the picture already. Step 0 marks where they are seen, 1 gives them
+// there the depth that the figures are compared with, and 2 the real one again: what is
+// drawn last stays, so their tops have to come after what they hide.
+static void DrawRailings(int step, int room_w, int room_h) {
+  glStencilFunc(step ? GL_EQUAL : GL_ALWAYS, 1, 0xff);
+  glStencilOp(GL_KEEP, GL_KEEP, step ? GL_KEEP : GL_REPLACE);
+  glDepthFunc(step ? GL_ALWAYS : GL_LEQUAL);
+  if (!step) glEnable(GL_POLYGON_OFFSET_FILL), glPolygonOffset(-1, -4);  // they are cut into strips
+  glDepthMask(step ? GL_TRUE : GL_FALSE);
+  glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+  glUniform1i(Loc(g_prog, "apart"), step == 1);
+  glUniform1i(Loc(g_prog, "mode"), kModeRoom);
+  glUniform2f(Loc(g_prog, "size"), room_w, room_h);
+  glBindTexture(GL_TEXTURE_2D, g_tex[0]);
+  glDrawArrays(GL_TRIANGLES, g_room_end, g_rail_end - g_room_end);
+  glDisable(GL_POLYGON_OFFSET_FILL);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glDepthMask(GL_TRUE);
+  glDepthFunc(GL_LEQUAL);
+  if (step == 1) glUniform1i(Loc(g_prog, "apart"), 1);
 }
 
 static void DrawShadowMap(int which, const float mat[16]) {
@@ -4105,6 +6004,48 @@ static void DrawLampMap(void) {
   }
 }
 
+// Each torch has a square of its own, seen from the flame straight down and far to the sides.
+// It is taken for higher than it is, or whoever stands close to it would darken half of the room.
+static const float kTorchUp = 15, kTorchNear = 3, kTorchFar = 160, kTorchWide = 1 / 4.5f;
+static void DrawTorchMap(void) {
+  int cell = kShadowRes / 4;
+  glBindFramebuffer(GL_FRAMEBUFFER, g_shadow_fbo[3]);
+  glViewport(0, 0, kShadowRes, kShadowRes);
+  glClear(GL_DEPTH_BUFFER_BIT);
+  float a = (kTorchFar + kTorchNear) / (kTorchFar - kTorchNear), b = 2 * kTorchFar * kTorchNear / (kTorchFar - kTorchNear);
+  int torches = g_world ? 0 : g_num_spots;
+  for (int i = 0; i < torches + g_cast.num; i++) {
+    int magic = i - torches;
+    const float *p = g_spot[magic < 0 ? i : g_cast.first + magic];
+    if (p[3] < 0.02f || fabsf(p[0] - g_cam_x) > 330 || fabsf(p[2] - g_cam_z) > 330) continue;
+    float h = p[1] + kTorchUp;
+    float mat[16] = { kTorchWide, 0, 0, 0,  0, 0, -a, -1,  0, kTorchWide, 0, 0,  -p[0] * kTorchWide, -p[2] * kTorchWide, a * h - b, h };
+    glViewport((i & 3) * cell, (i >> 2) * cell, cell, cell);
+    glUniformMatrix4fv(Loc(g_depth_prog, "mvp"), 1, GL_FALSE, mat);
+    const int *figures = magic < 0 ? g_spot_figures[i] : g_cast.figures[magic];
+    glUniform1i(Loc(g_depth_prog, "cut"), g_world);
+    if (magic < 0) {
+      glDrawArrays(GL_TRIANGLES, 0, g_spot_own[i][0]);
+      glDrawArrays(GL_TRIANGLES, g_spot_own[i][1], g_furniture_end - g_spot_own[i][1]);
+    } else if (!g_world) {
+      glDrawArrays(GL_TRIANGLES, 0, g_furniture_end);
+    } else {
+      // only what stands around it: the world is large
+      float y = p[2] / kDepthScale;
+      for (int k = 0; k < 2; k++) y = p[2] / kDepthScale - WorldHeight(p[0], y);
+      int row = (int)floorf(y / 8) - g_wy, from = IntMax(IntMin(row - 24, g_wrows), 0), to = IntMax(IntMin(row + 28, g_wrows), 0);
+      glUniform2f(Loc(g_depth_prog, "size"), g_wcols * 8, g_wrows * 16);
+      BindTexture(0, g_tex[0]);
+      if (g_wthings[to] > g_wthings[from]) glDrawArrays(GL_TRIANGLES, g_wthings[from], g_wthings[to] - g_wthings[from]);
+      glUniform2f(Loc(g_depth_prog, "size"), kAtlasW, kAtlasH);
+      BindTexture(0, g_tex[1]);
+    }
+    glUniform1i(Loc(g_depth_prog, "cut"), 1);
+    if (figures[1] > figures[0])
+      glDrawArrays(GL_TRIANGLES, figures[0], figures[1] - figures[0]);
+  }
+}
+
 static void Blur(int first, GLuint src, int w, int h) {
   glViewport(0, 0, w, h);
   for (int i = 0; i < 2; i++) {
@@ -4116,7 +6057,7 @@ static void Blur(int first, GLuint src, int w, int h) {
 }
 
 static void Upload(int which, int w, int h, const void *px) {
-  static int last_w[3], last_h[3];
+  static int last_w[4], last_h[4];
   glBindTexture(GL_TEXTURE_2D, g_tex[which]);
   if (last_w[which] != w || last_h[which] != h) {
     last_w[which] = w, last_h[which] = h;
@@ -4128,7 +6069,7 @@ static void Upload(int which, int w, int h, const void *px) {
 
 // What the rain and the mist of the woods look like, for g_prog.
 static void SetWeather(void) {
-  bool night = sram_progress_indicator < 2, dark = savegame_is_darkworld & 0x40;
+  bool night = sram_progress_indicator < 2, dark = g_dark_land;
   float v = g_glow_level;
   if (dark) glUniform3f(Loc(g_prog, "fogColor"), 0.50f * v, 0.45f * v, 0.55f * v);
   else if (night) glUniform3f(Loc(g_prog, "fogColor"), 0.36f * v, 0.42f * v, 0.50f * v);
@@ -4156,7 +6097,7 @@ static void SetWeather(void) {
 // |half|: half the width and height seen at depth 1. Leaves the mist in g_mist_tex.
 static void DrawMist(int w, int h, const float eye[3], float half_h, float focus, const float range[2]) {
   GLuint p = g_mist_prog;
-  float v = g_glow_level * (1 - 0.8f * g_end), dark = dung_want_lights_out ? 0.34f : 1, t = g_ticks;
+  float v = g_glow_level * (1 - 0.8f * Gloom()), dark = dung_want_lights_out ? 0.34f : 1, t = g_ticks;
   float lamp = 1.9f * g_lamp_power, fire = 1.45f * g_fire_power;
   glBindFramebuffer(GL_FRAMEBUFFER, g_mist_fbo);
   glViewport(0, 0, IntMax(w / 3, 1), IntMax(h / 3, 1));
@@ -4179,10 +6120,11 @@ static void DrawMist(int w, int h, const float eye[3], float half_h, float focus
               2 * kLampFar * kLampNear / (kLampFar - kLampNear));
   glUniform3fv(Loc(p, "firePos"), 1, g_fire_pos);
   glUniform3f(Loc(p, "fireColor"), fire, fire * 0.62f, fire * 0.28f);
-  glUniform1i(Loc(p, "spots"), g_num_spots);
-  if (g_num_spots) {
-    glUniform4fv(Loc(p, "spot"), g_num_spots, g_spot[0]);
-    glUniform3fv(Loc(p, "spotColor"), g_num_spots, g_spot_color[0]);
+  int spots = g_num_spots + g_num_flash;
+  glUniform1i(Loc(p, "spots"), spots);
+  if (spots) {
+    glUniform4fv(Loc(p, "spot"), spots, g_spot[0]);
+    glUniform3fv(Loc(p, "spotColor"), spots, g_spot_color[0]);
   }
   glDrawArrays(GL_TRIANGLES, 0, 3);
 }
@@ -4221,6 +6163,10 @@ static void BuildEndText(void) {
   }
 }
 
+static GLuint g_target;
+void Room3D_SetTarget(unsigned int framebuffer) { g_target = framebuffer; }
+bool Room3D_HasEffects(void) { return g_effects; }
+
 void Room3D_Render(int drawable_width, int drawable_height,
                    int vp_x, int vp_y, int vp_w, int vp_h) {
   float m[16];
@@ -4230,9 +6176,11 @@ void Room3D_Render(int drawable_width, int drawable_height,
        (float[4][2]){ {0, 0}, {g_overlay_w, 0}, {g_overlay_w, g_overlay_h}, {0, g_overlay_h} },
        (float[4]){ 1, 1, 1, 1 });
   BuildEndText();
-  int letters = g_nvtx;
+  int sky = 0;
+  int letters = g_nvtx, solo = g_warp.on ? g_num_solo : 0;
+  memcpy(&g_vtx[g_nvtx], g_solo, solo * sizeof(Vtx)), g_nvtx += solo;
 
-  int room_w = g_world ? kWTexW : g_tw * 8, room_h = g_world ? kWTexH : (g_th + kBarRows + kPotRows) * 8;
+  int room_w = g_world ? g_wcols * 8 : g_tw * 8, room_h = g_world ? g_wrows * 16 : (g_th + kBarRows + kPotRows) * 8;
   static bool had_world;
   if (!g_world)
     Upload(0, room_w, room_h, g_room_px);
@@ -4241,6 +6189,26 @@ void Room3D_Render(int drawable_width, int drawable_height,
   had_world = g_world;
   Upload(1, kAtlasW, kAtlasH, g_atlas_px);
   Upload(2, g_overlay_w, g_overlay_h, g_overlay_px);
+
+  static bool had_sky;
+  if (g_world && g_sunset) {
+    if (g_sunset_dirty || !had_sky) Upload(3, kSkyW, kSkyH, g_sky_px), had_sky = true, g_sunset_dirty = false;
+    // where the ground ends on the screen
+    float e[3], v[3] = { 0, -sinf(kPitch), -cosf(kPitch) }, t = 1.0f / tanf(kFov * 0.5f), q[16];
+    CameraEye(e);
+    BuildView(e, v, t * drawable_height / drawable_width, t, kNear, kFar, true, q);
+    float h = (WorldHeight(g_cam_x, kSkyFoot) * kHeightScale), z = kSkyFoot * kDepthScale, w = q[7] * h + q[11] * z + q[3] * g_cam_x + q[15];
+    float foot = (q[5] * h + q[9] * z + q[1] * g_cam_x + q[13]) / fmaxf(w, 1), one = 3 / 224.0f;  // half as large again as in the game
+    float half = 224 / 3.0f * drawable_width / drawable_height, top = foot + 84 * one, end = top - (kSkyH - 1) * one;
+    float u0 = g_sunset_u - half, u1 = g_sunset_u + half, v1 = kSkyH - 0.5f;
+    sky = g_nvtx;
+    Quad((float[4][3]){ {-1, 9, 0}, {1, 9, 0}, {1, top, 0}, {-1, top, 0} },
+         (float[4][2]){ {u0, 0.5f}, {u1, 0.5f}, {u1, 0.5f}, {u0, 0.5f} }, (float[4]){ 1, 1, 1, 1 });
+    Quad((float[4][3]){ {-1, top, 0}, {1, top, 0}, {1, end, 0}, {-1, end, 0} },
+         (float[4][2]){ {u0, 0}, {u1, 0}, {u1, kSkyH - 1}, {u0, kSkyH - 1} }, (float[4]){ 1, 1, 1, 1 });
+    Quad((float[4][3]){ {-1, end, 0}, {1, end, 0}, {1, -9, 0}, {-1, -9, 0} },
+         (float[4][2]){ {u0, v1}, {u1, v1}, {u1, v1}, {u0, v1} }, (float[4]){ 1, 1, 1, 1 });
+  }
 
   glBindVertexArray(g_vao);
   glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
@@ -4260,12 +6228,21 @@ void Room3D_Render(int drawable_width, int drawable_height,
     float sun_eye[3] = { sun_x + 128 - kSunDir[0] * 200, -kSunDir[1] * 200, sun_z + 150 - kSunDir[2] * 200 };
     BuildView(g_fire_pos, fire_dir, 0.42f, 0.55f, 4, 260, true, fire_mat);
     BuildView(sun_eye, kSunDir, 1 / 130.0f, 1 / 130.0f, 20, 400, false, sun_mat);
+    if (g_strike > 0) {
+      float dir[3], from[3];
+      StrikeDir(dir);
+      for (int i = 0; i < 3; i++) from[i] = (i == 1 ? 10 : g_link_at[i]) - dir[i] * 220;
+      BuildView(from, dir, 1 / 200.0f, 1 / 200.0f, 20, 460, false, sun_mat);
+    }
     if (g_world) {
       const float *sun = g_flash > 0 ? g_bolt : kWorldSun;
-      float d[3] = { g_cam_x - sun[0] * 500, g_cam_y - sun[1] * 500, g_cam_z - 60 - sun[2] * 500 };
-      BuildView(d, sun, 1 / 330.0f, 1 / 330.0f, 20, 1000, false, sun_mat);
+      float far = fmaxf(g_zoom, 1), wide = 330 * far, back = 500 * far;
+      float d[3] = { g_cam_x - sun[0] * back, g_cam_y - sun[1] * back, g_cam_z - 60 * far - sun[2] * back };
+      BuildView(d, sun, 1 / wide, 1 / wide, 20, back * 2, false, sun_mat);
     }
     glUseProgram(g_depth_prog);
+    glUniform1f(Loc(g_depth_prog, "roof"), kLedge - 1);
+    glUniform1i(Loc(g_depth_prog, "apart"), 0);
     glUniform2f(Loc(g_depth_prog, "size"), kAtlasW, kAtlasH);
     BindTexture(0, g_tex[1]);
     glViewport(0, 0, kShadowRes, kShadowRes);
@@ -4273,12 +6250,17 @@ void Room3D_Render(int drawable_width, int drawable_height,
       glBindFramebuffer(GL_FRAMEBUFFER, g_shadow_fbo[1]);
       glClear(GL_DEPTH_BUFFER_BIT);
       DrawWorldCasters(sun_mat);
+      glUniform2f(Loc(g_depth_prog, "size"), kAtlasW, kAtlasH);
+      BindTexture(0, g_tex[1]);
     } else {
       DrawShadowMap(0, fire_mat);
       DrawShadowMap(1, sun_mat);
     }
     if (g_lamp_power > 0)
       DrawLampMap();
+    if ((!g_world && g_num_spots) || g_cast.num)
+      DrawTorchMap();
+    BindTexture(6, g_shadow_tex[3]);
     BindTexture(4, g_shadow_tex[2]);
     BindTexture(1, g_shadow_tex[0]);
     BindTexture(2, g_shadow_tex[1]);
@@ -4287,9 +6269,9 @@ void Room3D_Render(int drawable_width, int drawable_height,
   }
 
   glViewport(0, 0, drawable_width, drawable_height);
-  float left = 1 - 0.85f * g_end;
+  float left = 1 - 0.85f * Gloom();
   glClearColor(g_clear[0] * left, g_clear[1] * left, g_clear[2] * left, 1.0f);
-  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | (effects ? GL_STENCIL_BUFFER_BIT : 0));
 
   float view_dir[3] = { 0, -sinf(kPitch), -cosf(kPitch) };
   float fy = 1.0f / tanf(kFov * 0.5f);
@@ -4298,6 +6280,16 @@ void Room3D_Render(int drawable_width, int drawable_height,
 
   int loc_mvp = Loc(g_prog, "mvp"), loc_mode = Loc(g_prog, "mode"), loc_size = Loc(g_prog, "size");
   glUseProgram(g_prog);
+  if (sky) {
+    static const float kPlain[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+    glUniformMatrix4fv(loc_mvp, 1, GL_FALSE, kPlain);
+    glUniform1i(loc_mode, kModeFlat);
+    glUniform2f(loc_size, kSkyW, kSkyH);
+    BindTexture(0, g_tex[3]);
+    glDisable(GL_DEPTH_TEST);
+    glDrawArrays(GL_TRIANGLES, sky, 18);
+    glEnable(GL_DEPTH_TEST);
+  }
   glUniformMatrix4fv(loc_mvp, 1, GL_FALSE, m);
   glUniform1i(Loc(g_prog, "lit"), effects);
   if (effects) {
@@ -4316,19 +6308,40 @@ void Room3D_Render(int drawable_width, int drawable_height,
     else glUniform3f(Loc(g_prog, "sunColor"), sun * 1.15f, sun * 0.92f, sun * 0.58f);
     glUniform4fv(Loc(g_prog, "window"), 1, g_window);
     glUniform1f(Loc(g_prog, "windowX"), g_window_x);
-    glUniform1i(Loc(g_prog, "spots"), g_num_spots);
+    glUniform2f(Loc(g_prog, "panes"), 0, 0);
+    float bolt = g_strike * g_glow_level * (1 - 0.85f * Gloom());
+    glUniform3f(Loc(g_prog, "strike"), 0.75f * bolt, 0.88f * bolt, 1.1f * bolt);
+    if (g_strike > 0) {
+      const Panes *q = &g_panes[g_strike_row];
+      float dir[3], low = 1e9f, high = -1e9f;
+      StrikeDir(dir);
+      for (int i = 0; i < g_num_panes; i++) low = fminf(low, g_panes[i].y0), high = fmaxf(high, g_panes[i].y1);
+      glUniform2f(Loc(g_prog, "glass"), low - 6, high + 6);
+      glUniform3fv(Loc(g_prog, "sunDir"), 1, dir);
+      glUniform3f(Loc(g_prog, "sunColor"), 1.45f * g_strike, 1.7f * g_strike, 2.2f * g_strike);
+      glUniform4f(Loc(g_prog, "window"), q->y0, q->y1, q->z, q->z + 20);
+      glUniform1f(Loc(g_prog, "windowX"), q->x);
+      glUniform2f(Loc(g_prog, "panes"), kPaneStep, q->count);
+    }
+    int spots = g_num_spots + g_num_flash;
+    glUniform1i(Loc(g_prog, "spots"), spots);
+    glUniform1i(Loc(g_prog, "torches"), g_world ? 0 : g_num_spots);
+    glUniform1i(Loc(g_prog, "magicFrom"), g_cast.first), glUniform1i(Loc(g_prog, "magicTo"), g_cast.first + g_cast.num);
+    glUniform4f(Loc(g_prog, "torchView"), kTorchWide, (kTorchFar + kTorchNear) / (kTorchFar - kTorchNear),
+                2 * kTorchFar * kTorchNear / (kTorchFar - kTorchNear), kTorchUp);
     float lit = SpotsLit();
-    if (g_num_spots) {
+    if (spots) {
       float spot[kMaxSpots][4];
       memcpy(spot, g_spot, sizeof(spot));
       for (int i = 0; i < g_num_spots; i++)
         spot[i][3] *= 0.85f / (1 + 0.12f * fmaxf(lit - 1, 0)) * (1.0f + 0.05f * sinf(g_ticks * 0.21f + i * 1.7f) + 0.03f * sinf(g_ticks * 0.47f + i));
-      glUniform4fv(Loc(g_prog, "spot"), g_num_spots, spot[0]);
-      glUniform3fv(Loc(g_prog, "spotColor"), g_num_spots, g_spot_color[0]);
+      glUniform4fv(Loc(g_prog, "spot"), spots, spot[0]);
+      glUniform3fv(Loc(g_prog, "spotColor"), spots, g_spot_color[0]);
     }
     float level = fmaxf(1 - g_dark, 0.07f) * (g_fire_power + g_sun_power > 0 ? 1 : 1.25f - 0.25f * fminf(lit, 1));
     if (night) glUniform3f(Loc(g_prog, "ambient"), 0.62f * level, 0.60f * level, 0.70f * level);
     else glUniform3f(Loc(g_prog, "ambient"), 0.70f * level, 0.66f * level, 0.66f * level);
+    if (g_strike > 0) glUniform3f(Loc(g_prog, "ambient"), 0.62f * level + 0.16f * g_strike, 0.60f * level + 0.20f * g_strike, 0.70f * level + 0.30f * g_strike);
     glUniform1i(Loc(g_prog, "outdoor"), g_world);
     glUniform3f(Loc(g_prog, "haze"), g_clear[0] * left, g_clear[1] * left, g_clear[2] * left);
     if (g_world) {
@@ -4336,8 +6349,11 @@ void Room3D_Render(int drawable_width, int drawable_height,
       if (night) glUniform3f(Loc(g_prog, "ambient"), 0.62f, 0.66f, 0.80f), glUniform3f(Loc(g_prog, "sunColor"), 0.20f, 0.26f, 0.36f);
       else glUniform3f(Loc(g_prog, "ambient"), 0.68f, 0.70f, 0.78f), glUniform3f(Loc(g_prog, "sunColor"), 0.62f, 0.55f, 0.40f);
     }
-    glUniform1f(Loc(g_prog, "glow"), g_glow_level * (1 - 0.85f * g_end));
-    glUniform4f(Loc(g_prog, "fallen"), g_link_at[0], g_link_at[1] - 12, g_link_at[2], g_end);
+    glUniform1f(Loc(g_prog, "glow"), g_glow_level * (1 - 0.85f * Gloom()));
+    glUniform1f(Loc(g_prog, "day"), g_world && !night);
+    glUniform4f(Loc(g_prog, "fallen"), g_link_at[0], g_link_at[1] - 12, g_link_at[2], Gloom());
+    glUniform4f(Loc(g_prog, "gem"), g_gem.at[0], g_gem.at[1] - 16, g_gem.at[2] + 6, g_gem.power * (0.35f + 0.65f * g_gem.size));
+    glUniform1f(Loc(g_prog, "gemTurn"), g_gem.turn);
     float red = g_end_red;
     glUniform3f(Loc(g_prog, "fallenTint"), 0.10f + 0.62f * red, 0.12f - 0.01f * red, 0.21f - 0.08f * red);
     float cc[3], cp = g_charge * (0.75f + 0.35f * g_charge_full * (1 + 0.2f * sinf(g_ticks * 0.35f)));
@@ -4356,30 +6372,77 @@ void Room3D_Render(int drawable_width, int drawable_height,
                 2 * kLampFar * kLampNear / (kLampFar - kLampNear));
   }
 
+  int loc_apart = Loc(g_prog, "apart");
+  glUniform1i(loc_apart, 0);
+  glUniform1f(Loc(g_prog, "roof"), 10000);
+  glUniform4f(Loc(g_prog, "from"), eye[0], eye[1], eye[2], g_cam_z + 150 * fmaxf(Zoom(), 1));
+  glUniform1f(Loc(g_prog, "zoom"), Zoom());
   glUniform1i(loc_mode, kModeRoom);
   glUniform2f(loc_size, room_w, room_h);
   glBindTexture(GL_TEXTURE_2D, g_tex[0]);
   glDrawArrays(GL_TRIANGLES, 0, g_room_end);
 
-  glUniform1i(loc_mode, kModeBlob);
   glEnable(GL_BLEND);
+  if (g_sheet_start > g_rail_end) {
+    glUniform1i(loc_mode, kModeWater);
+    glUniform2f(Loc(g_prog, "pool"), kWaterU + 8, (g_th + kBarRows) * 8 + 8);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDrawArrays(GL_TRIANGLES, g_rail_end, g_sheet_start - g_rail_end);
+  }
+  if (g_water_end > g_sheet_start) {
+    glUniform1i(loc_mode, kModeRoom);
+    glUniform1f(Loc(g_prog, "veil"), dung_hdr_bg2_properties == 7 ? 0.6f : 0.5f);
+    glBlendFunc(GL_SRC_ALPHA, dung_hdr_bg2_properties == 7 ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
+    glDrawArrays(GL_TRIANGLES, g_sheet_start, g_water_end - g_sheet_start);
+    glUniform1f(Loc(g_prog, "veil"), 0);
+  }
+  glUniform1i(loc_mode, kModeBlob);
   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
   glDepthMask(GL_FALSE);
-  glDrawArrays(GL_TRIANGLES, g_room_end, g_shadow_end - g_room_end);
+  glDrawArrays(GL_TRIANGLES, g_water_end, g_shadow_end - g_water_end);
   glDepthMask(GL_TRUE);
   glDisable(GL_BLEND);
 
+  bool rails = effects && !g_world && g_rail_end > g_room_end;
+  if (rails) {
+    glEnable(GL_STENCIL_TEST);
+    DrawRailings(0, room_w, room_h);
+    glStencilFunc(GL_ALWAYS, 0, 0xff);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_ZERO);
+  }
   glUniform1i(loc_mode, kModeSprite);
   glUniform2f(loc_size, kAtlasW, kAtlasH);
+  glUniform1i(loc_apart, 1);
   glBindTexture(GL_TEXTURE_2D, g_tex[1]);
-  glDrawArrays(GL_TRIANGLES, g_shadow_end, g_sprite_end - g_shadow_end);
+  if (rails) {
+    for (int i = 0; i < g_num_over; i++)
+      glDrawArrays(GL_TRIANGLES, g_over[i][0], g_over[i][1] - g_over[i][0]);
+    DrawRailings(1, room_w, room_h);
+    glStencilFunc(GL_ALWAYS, 0, 0xff);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_ZERO);
+    glUniform1i(loc_mode, kModeSprite);
+    glUniform2f(loc_size, kAtlasW, kAtlasH);
+    glBindTexture(GL_TEXTURE_2D, g_tex[1]);
+    for (int i = 0, at = g_shadow_end; i <= g_num_over; i++) {
+      int to = i < g_num_over ? g_over[i][0] : g_sprite_end;
+      if (to > at) glDrawArrays(GL_TRIANGLES, at, to - at);
+      if (i < g_num_over) at = g_over[i][1];
+    }
+    DrawRailings(2, room_w, room_h);
+    glDisable(GL_STENCIL_TEST);
+    glBindTexture(GL_TEXTURE_2D, g_tex[1]);
+    glUniform2f(loc_size, kAtlasW, kAtlasH);
+  } else {
+    glDrawArrays(GL_TRIANGLES, g_shadow_end, g_sprite_end - g_shadow_end);
+  }
+  glUniform1i(loc_apart, 0);
 
   if (effects) {
     glUniform1i(loc_mode, kModeGlow);
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
-    glDrawArrays(GL_TRIANGLES, g_caster_end, sprites_end - g_caster_end);
+    glDrawArrays(GL_TRIANGLES, g_torch_end, g_glow_end - g_torch_end);
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
   }
@@ -4394,7 +6457,7 @@ void Room3D_Render(int drawable_width, int drawable_height,
     const float *range = g_world ? kFocusWorld : g_th == 32 ? kFocusSmall : kFocusLarge;
     bool misty = !g_world && g_mist > 0 && g_mist_prog;
     if (misty) DrawMist(w, h, eye, 1 / fy, focus, range);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_target);
     glViewport(0, 0, w, h);
     glUseProgram(g_post_prog);
     glUniform1f(Loc(g_post_prog, "misty"), misty);
@@ -4404,13 +6467,17 @@ void Room3D_Render(int drawable_width, int drawable_height,
     BindTexture(1, g_scene_depth);
     BindTexture(0, g_scene_tex);
     glUniform4f(Loc(g_post_prog, "lens"), kNear, kFar, focus, g_fade);
-    glUniform2f(Loc(g_post_prog, "range"), range[0] * (1 + g_end), range[1] * (1 + g_end));
+    glUniform2f(Loc(g_post_prog, "range"), range[0] * (1 + g_end) * Zoom(), range[1] * (1 + g_end) * Zoom());
     glUniform1f(Loc(g_post_prog, "rim"), g_world ? 0.75f : 0.0f);
     float cw = m[3] * g_link_at[0] + m[7] * g_link_at[1] + m[11] * g_link_at[2] + m[15];
     glUniform4f(Loc(g_post_prog, "charge"),
                 (m[0] * g_link_at[0] + m[4] * g_link_at[1] + m[8] * g_link_at[2] + m[12]) / cw * 0.5f + 0.5f,
                 (m[1] * g_link_at[0] + m[5] * g_link_at[1] + m[9] * g_link_at[2] + m[13]) / cw * 0.5f + 0.5f,
                 g_veil, (float)w / h);
+    float wave[30];
+    for (int i = 0; i < 30; i++) wave[i] = g_warp.wave[i] / fmaxf(g_overlay_w, 1);
+    glUniform4f(Loc(g_post_prog, "warp"), g_warp.on, g_overlay_h / 8.0f, (frame_counter & 1) * 0.5f, g_warp.on ? g_warp.white : 0);
+    glUniform1fv(Loc(g_post_prog, "wave"), 30, wave);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     // the next frame must not read what it draws to
     BindTexture(5, 0);
@@ -4419,6 +6486,16 @@ void Room3D_Render(int drawable_width, int drawable_height,
     BindTexture(1, g_shadow_tex[0]);
     glActiveTexture(GL_TEXTURE0);
     glUseProgram(g_prog);
+    if (solo) {
+      glUniform1i(loc_mode, kModeSprite);
+      glUniform2f(loc_size, kAtlasW, kAtlasH);
+      BindTexture(0, g_tex[1]);
+      glEnable(GL_BLEND);
+      glBlendColor(0, 0, 0, main_module_index == 9 ? 1 : 1 - g_warp.white * g_warp.white);  // with the mirror he is always seen
+      glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+      glDrawArrays(GL_TRIANGLES, letters, solo);
+      glDisable(GL_BLEND);
+    }
   }
 
   static const float kIdentity[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };

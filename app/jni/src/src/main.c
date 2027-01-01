@@ -68,8 +68,7 @@ static uint8 g_paused, g_turbo, g_replay_turbo = true, g_cursor = true;
 static uint8 g_current_window_scale;
 static uint8 g_gamepad_buttons;
 static int g_input1_state;
-static bool g_display_perf;
-static int g_curr_fps;
+static int g_curr_fps, g_shown_fps;
 static int g_ppu_render_flags = 0;
 static int g_snes_width, g_snes_height;
 static int g_sdl_audio_mixer_volume = SDL_MIX_MAXVOLUME;
@@ -154,6 +153,14 @@ static SDL_HitTestResult HitTestCallback(SDL_Window *win, const SDL_Point *pt, v
 }
 
 static void DrawPpuFrameWithPerf() {
+  static uint64 since;
+  static int frames;
+  uint64 now = SDL_GetPerformanceCounter(), second = SDL_GetPerformanceFrequency();
+  frames++;
+  if (now - since >= second / 2) {
+    g_shown_fps = (int)((double)frames * second / (now - since) + 0.5);
+    since = now, frames = 0;
+  }
   int render_scale = PpuGetCurrentRenderScale(g_zenv.ppu, g_ppu_render_flags);
   uint8 *pixel_buffer = 0;
   int pitch = 0;
@@ -168,7 +175,7 @@ static void DrawPpuFrameWithPerf() {
                              &pixel_buffer, &pitch);
   if (title) {
     Room3D_DrawTitle(pixel_buffer, pitch, g_snes_width, g_snes_height, render_scale, g_ppu_render_flags);
-  } else if (g_display_perf || g_config.display_perf_title) {
+  } else if (g_config.display_perf_title) {
     static float history[64], average;
     static int history_pos;
     uint64 before = SDL_GetPerformanceCounter();
@@ -182,8 +189,8 @@ static void DrawPpuFrameWithPerf() {
   } else {
     ZeldaDrawPpuFrame(pixel_buffer, pitch, g_ppu_render_flags);
   }
-  if (g_display_perf)
-    RenderNumber(pixel_buffer + pitch * render_scale, pitch, g_curr_fps, render_scale == 4);
+  if (g_config.display_perf)
+    RenderNumber(pixel_buffer + pitch * render_scale, pitch, g_shown_fps, render_scale == 4);
   // the second screen's save-state picker grabs a thumbnail off this frame
   extern void SecondScreen_CaptureFrameHook(const uint8 *px, int pitch, int width, int height);
   SecondScreen_CaptureFrameHook(pixel_buffer, pitch,
@@ -722,6 +729,17 @@ static void RenderNumber(uint8 *dst, size_t pitch, int n, bool big) {
     RenderDigit(dst + (i << big), pitch, *s - '0', 0xffffff, big);
 }
 
+// The same number for the views that are not drawn from that buffer.
+const uint32 *ZeldaGetPerfNumber(void) {
+  static uint32 px[64 * 16];
+  if (!g_config.display_perf) return NULL;
+  memset(px, 0, sizeof(px));
+  RenderNumber((uint8 *)px, 64 * 4, g_shown_fps, false);
+  for (int i = 0; i < 64 * 16; i++)
+    if (px[i]) px[i] |= 0xff000000;
+  return px;
+}
+
 static void HandleCommand_Locked(uint32 j, bool pressed);
 
 static void HandleCommand(uint32 j, bool pressed) {
@@ -802,7 +820,7 @@ static void HandleCommand_Locked(uint32 j, bool pressed) {
     case kKeys_ReplayTurbo: g_replay_turbo = !g_replay_turbo; break;
     case kKeys_WindowBigger: ChangeWindowScale(1); break;
     case kKeys_WindowSmaller: ChangeWindowScale(-1); break;
-    case kKeys_DisplayPerf: g_display_perf ^= 1; break;
+    case kKeys_DisplayPerf: g_config.display_perf ^= 1; break;
     case kKeys_ToggleRenderer: g_ppu_render_flags ^= kPpuRenderFlags_NewRenderer; break;
     case kKeys_VolumeUp:
     case kKeys_VolumeDown: HandleVolumeAdjustment(j == kKeys_VolumeUp ? 1 : -1); break;
@@ -860,6 +878,8 @@ static void HandleGamepadInput(int button, bool pressed) {
     g_gamepad_last_cmd[button] = FindCmdForGamepadButton(button, g_gamepad_modifiers);
   if (g_gamepad_last_cmd[button] != 0)
     HandleCommand(g_gamepad_last_cmd[button], pressed);
+  else if (button == kGamepadBtn_R3 && pressed)
+    Room3D_ZoomPress();
 }
 
 static void HandleVolumeAdjustment(int volume_adjustment) {
@@ -925,6 +945,9 @@ static void HandleGamepadAxisInput(int gamepad_id, int axis, int value) {
       buttons = kSegmentToButtons[(uint8)(angle + 16 + 64) >> 5];
     }
     g_gamepad_buttons = buttons;
+  } else if (axis == SDL_CONTROLLER_AXIS_RIGHTY) {
+    int past = value > 9000 ? value - 9000 : value < -9000 ? value + 9000 : 0;
+    Room3D_ZoomStick(past / 23768.0f);
   } else if ((axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT)) {
     if (value < 12000 || value >= 16000)  // hysteresis
       HandleGamepadInput(axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? kGamepadBtn_L2 : kGamepadBtn_R2, value >= 12000);

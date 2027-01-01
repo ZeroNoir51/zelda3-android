@@ -49,6 +49,19 @@ typedef struct WorldArea {
 // Called before the lines of a frame are drawn. Returns whether the picture
 // can be as wide as it likes.
 bool World_BeginFrame(struct Ppu *ppu);
+// Called after them, for what comes next.
+void World_EndFrame(struct Ppu *ppu, uint32 render_flags);
+
+// The flat game from another distance. What is seen goes from x0,y0 to x1,y1 of a picture
+// that is a bit larger; the hud goes over its middle as large as ever, where its alpha is set.
+typedef struct WorldZoomView {
+  const uint32 *px, *hud;
+  int width, height, stride, max_height;
+  float x0, y0, x1, y1;
+  int hud_height, screen_width, screen_height;  // the hud is 256 wide
+} WorldZoomView;
+// NULL when the picture of the game is to be shown as it is.
+const WorldZoomView *World_ZoomView(void);
 // Area at a place in the world, or NULL outside of it.
 const WorldArea *World_AreaAt(int wx, int wy);
 
@@ -70,9 +83,12 @@ typedef struct WorldSeam {
   uint8 across;          // 0: the line between the areas goes down, 1: it goes to the right
   int8 shift;            // tiles from where it is before the line to where it is after it, 2 or -2
   int16 line, from, to;  // in tiles; what is shifted goes from |from| to |to|
+  bool held;             // what comes before |from| is the same on both sides and stays
 } WorldSeam;
 const WorldSeam *World_Seams(int *count);
 uint16 World_Tile(int tx, int ty, int *head);
+bool World_MendedFrom(int dark, int tx, int ty, int *from_x, int *from_y);
+bool World_IsCastle(int tx, int ty);
 int World_ObjectKind(uint16 e, int head);
 void World_DrawTile(uint8 *px, int stride, int tx, int ty, uint16 e, const uint8 lut[3][32]);
 
@@ -84,6 +100,14 @@ const WorldArea *World_FiguresAt(int i);
 // Whether the sprite in slot |k| is drawn as a figure instead of the pieces the
 // game puts on its screen: past the edges it leaves some out.
 bool World_IsApart(int k);
+// Indoors: whole figures of the sprites that are at or past the edges of the screen of
+// the game, which leaves pieces of them out. Sets the bits of their slots in |mask|.
+typedef struct EdgePiece {
+  int16 x, y;    // from the corner of that screen
+  uint16 chr;    // as in the memory of the ppu
+  uint8 size, slot;
+} EdgePiece;
+int World_EdgePieces(EdgePiece *out, int max, uint16 *mask);
 // The 128 sprite colors an area has at the moment.
 const uint16 *World_SpriteColors(const WorldArea *a);
 

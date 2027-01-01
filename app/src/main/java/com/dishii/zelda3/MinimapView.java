@@ -149,7 +149,7 @@ public class MinimapView extends View {
     private final RectF tabItemsR = new RectF(), tabGearR = new RectF(), tabMapR = new RectF();
     private final RectF view3dR = new RectF();   // 2D/3D switch, empty when unavailable
     private final RectF tabSettingsR = new RectF(), remapBackR = new RectF();
-    private final RectF[] settingsRowR = new RectF[12 + FEAT_MASKS.length];
+    private final RectF[] settingsRowR = new RectF[13 + FEAT_MASKS.length];
     private final RectF[] remapRowR = new RectF[12];
     private final RectF mapAreaR = new RectF(), yRingR = new RectF(), xRingR = new RectF();
 
@@ -427,6 +427,20 @@ public class MinimapView extends View {
         }
     };
 
+    // What is installed, in plain type: the font of the game has no dots or dashes.
+    private void drawVersion(Canvas c, float right, float y, float size) {
+        String s = BuildConfig.VERSION_NAME + "  (build " + BuildConfig.VERSION_CODE + ", "
+                + new java.text.SimpleDateFormat("dd/MM/yyyy HH:mm", java.util.Locale.US)
+                        .format(new java.util.Date(BuildConfig.BUILD_TIME)) + ")";
+        versionPaint.setTextSize(size);
+        versionPaint.setTextAlign(Paint.Align.RIGHT);
+        versionPaint.setColor(Color.rgb(214, 204, 170));
+        versionPaint.setShadowLayer(3 * u, 0, u, Color.BLACK);
+        c.drawText(s, right, y, versionPaint);
+    }
+
+    private final Paint versionPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
     /** True when another screen already shows the companion UI. */
     protected boolean hasCompanionScreen() {
         return false;
@@ -443,6 +457,7 @@ public class MinimapView extends View {
             if (show && getVisibility() != VISIBLE) {
                 // an external screen that went away leaves the game's HUD hidden
                 if (GameState.isHudHidden()) GameState.setHudHidden(false);
+                Log.i(TAG, "Buttons of the item menu shown");
             }
             pollStateThumbnail();
         } catch (UnsatisfiedLinkError e) {
@@ -451,7 +466,13 @@ public class MinimapView extends View {
         }
         if (!show && optionsOpen) closeOptions();
         int vis = show ? VISIBLE : INVISIBLE;
-        if (getVisibility() != vis) setVisibility(vis);
+        if (getVisibility() != vis) {
+            setVisibility(vis);
+            // The window tells the compositor which part of it lets the game's surface
+            // through, and works that out only in a layout: without one, a view that was
+            // invisible until now stays inside that part and may never reach the screen.
+            requestLayout();
+        }
         if (show) invalidate();
     }
 
@@ -493,7 +514,8 @@ public class MinimapView extends View {
             return;
         }
         // in the margin that a wide picture leaves to the right of the menu
-        float bw = 204 * u, bh = 76 * u, x = w - bw - 16 * u, y = h - bh - 24 * u;
+        float bw = 204 * u, bh = 76 * u, x = w - bw - 16 * u, y = h - bh - 44 * u;
+        drawVersion(c, w - 16 * u, h - 16 * u, 17 * u);
         optionsR.set(x, y, x + bw, y + bh);
         drawTabButton(c, optionsR, "OPTIONS", false);
         if (GameState.hasRoom3d()) {
@@ -1125,12 +1147,14 @@ public class MinimapView extends View {
             return;
         }
         drawText(c, "SETTINGS", r.centerX() - textWidth("SETTINGS", 3 * u) / 2, r.top + 18 * u, 3 * u);
+        drawVersion(c, r.right - 24 * u, r.bottom - 14 * u, 17 * u);
 
-        boolean ws = false, crt = false, hudHidden = false;
+        boolean ws = false, crt = false, fps = false, hudHidden = false;
         int feats = 0;
         if (!nativeBroken) {
             ws = GameState.isWidescreen();
             crt = GameState.isCrtFilter();
+            fps = GameState.isFpsCounter();
             hudHidden = GameState.isHudHidden();
             feats = GameState.getFeatures();
         }
@@ -1138,7 +1162,7 @@ public class MinimapView extends View {
         for (int i = 0; i < settingsRowR.length; i++) if (rowShown(i)) n++;
         float rowH = 76 * u, gap = 18 * u;
         settingsListTop = r.top + 56 * u;
-        settingsListBot = r.bottom - 16 * u;
+        settingsListBot = r.bottom - 38 * u;
         settingsMaxScroll = Math.max(0, n * (rowH + gap) - gap - (settingsListBot - settingsListTop));
         settingsScroll = clamp(settingsScroll, 0, settingsMaxScroll);
 
@@ -1176,8 +1200,9 @@ public class MinimapView extends View {
                 v = !msuPack ? "NO PACK"
                         : msuOn != msuOnApplied ? "RESTART" : (msuOn ? "ON" : "OFF");
             }
+            else if (i == 12) { label = "FPS COUNTER"; v = fps ? "ON" : "OFF"; }
             else {
-                int f = i - 12;
+                int f = i - 13;
                 label = FEAT_LABELS[f];
                 v = (((feats & FEAT_MASKS[f]) != 0) ^ FEAT_INVERT[f]) ? "ON" : "OFF";
             }
@@ -1274,8 +1299,12 @@ public class MinimapView extends View {
                 // playing over a paused SPC - so this waits for a restart too
                 msuOn = !msuOn;
                 updateIni("[Sound]", "EnableMSU", msuOn ? msuOnValue : "false");
+            } else if (i == 12) {
+                boolean on = !GameState.isFpsCounter();
+                GameState.setFpsCounter(on);
+                updateIni("[General]", "DisplayPerf", on ? "1" : "0");
             } else {
-                int f = i - 12;
+                int f = i - 13;
                 boolean on = (GameState.getFeatures() & FEAT_MASKS[f]) == 0;
                 GameState.setFeature(FEAT_MASKS[f], on);
                 updateIni(FEAT_SECTIONS[f], FEAT_KEYS[f], on ? "1" : "0");

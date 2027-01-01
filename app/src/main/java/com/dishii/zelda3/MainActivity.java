@@ -74,6 +74,12 @@ public class MainActivity extends SDLActivity {
         super.onCreate(savedInstanceState);
         CrashLog.install(this);
 
+        try {
+            addMenuOverlay();
+        } catch (RuntimeException e) {
+            Log.e(TAG, "No buttons in the item menu", e);
+        }
+
         // None of the second-screen setup is worth dying for: if any of it
         // throws on unfamiliar hardware (issue #19: instant close at launch on
         // the Thor Max), run the game single-screen instead of crashing.
@@ -81,7 +87,6 @@ public class MainActivity extends SDLActivity {
             displayManager = (DisplayManager) getSystemService(DISPLAY_SERVICE);
             displayManager.registerDisplayListener(displayListener, null);
             showSecondScreenIfPresent();
-            addMenuOverlay();
 
             IntentFilter dumpFilter = new IntentFilter(getPackageName() + ".DUMP");
             if (Build.VERSION.SDK_INT >= 33) {

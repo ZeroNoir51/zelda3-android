@@ -39,6 +39,9 @@ public class GameState {
     /** Toggle the CRT filter (scanlines + rgb mask) at runtime; applied on the game thread. */
     public static native void setCrtFilter(boolean on);
     public static native boolean isCrtFilter();
+    /** Show how many frames per second are drawn; applied on the game thread. */
+    public static native void setFpsCounter(boolean on);
+    public static native boolean isFpsCounter();
     /** Blank the game's own HUD strip on the top screen; applied on the game thread. */
     public static native void setHudHidden(boolean hide);
     public static native boolean isHudHidden();
